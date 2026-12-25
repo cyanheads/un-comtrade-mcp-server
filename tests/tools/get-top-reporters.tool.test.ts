@@ -2,9 +2,12 @@
  * @fileoverview Tests for goods reporter rankings.
  * @module tests/tools/get-top-reporters.tool.test
  */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTopReportersTool } from '@/mcp-server/tools/definitions/get-top-reporters.tool.js';
 import {
   ComtradeDataService,
@@ -12,8 +15,17 @@ import {
   initComtradeDataService,
   periodFailureError,
 } from '@/services/comtrade-data/comtrade-data-service.js';
-import { initComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
+import { initComtradeMetaService } from '@/services/comtrade-meta/comtrade-meta-service.js';
+import {
+  getComtradeReferenceService,
+  initComtradeReferenceService,
+} from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { CountryEntry } from '@/services/comtrade-reference/types.js';
+
+const META_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-meta');
+const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
+const readMetaFixture = (name: string) => readFileSync(join(META_FIXTURES, name), 'utf8');
+const readPreviewFixture = (name: string) => readFileSync(join(PREVIEW_FIXTURES, name), 'utf8');
 
 const settings = vi.hoisted(() => ({
   apiBaseUrl: 'https://comtradeapi.un.org',
@@ -94,7 +106,7 @@ it('keeps the aggregate per reporter and preserves zero and missing values on ex
   ]);
 });
 
-async function runRanking(input: Record<string, unknown> = args) {
+async function runRanking(input: z.input<typeof getTopReportersTool.input> = args) {
   const result = await runToolContract(getTopReportersTool, input);
   expect(result.isError).not.toBe(true);
   return {
@@ -116,7 +128,9 @@ it('excludes overlapping groups, keeps 490, collapses duplicates, and ranks befo
     { ...aggregate(76, 300), motCode: 3 },
   ]);
   const { output, text } = await runRanking({ ...args, limit: 3 });
-  expect(fetch).toHaveBeenCalledOnce();
+  expect(
+    fetch.mock.calls.filter(([input]) => String(input).includes('/public/v1/preview/')),
+  ).toHaveLength(1);
   expect(output).toMatchObject({
     period: '2023',
     classification: 'HS',
@@ -133,14 +147,23 @@ it('excludes overlapping groups, keeps 490, collapses duplicates, and ranks befo
         primaryValueUsd: 40,
         rank: 1,
         sharePercent: 44.44,
+        classificationCode: 'H6',
       },
-      { reporterCode: 842, reporterDesc: 'USA', primaryValueUsd: 40, rank: 2, sharePercent: 44.44 },
+      {
+        reporterCode: 842,
+        reporterDesc: 'USA',
+        primaryValueUsd: 40,
+        rank: 2,
+        sharePercent: 44.44,
+        classificationCode: 'H6',
+      },
       {
         reporterCode: 490,
         reporterDesc: 'Other Asia, nes',
         primaryValueUsd: 10,
         rank: 3,
         sharePercent: 11.11,
+        classificationCode: 'H6',
       },
     ],
   });
@@ -168,15 +191,17 @@ it('withholds ranking when unknown or partner-only identities may affect eligibi
       reporterCode: 999,
       reporterDesc: 'Unlisted area',
       primaryValueUsd: 30,
+      classificationCode: 'H6',
       referenceCaveat: 'This code is absent from UN Comtrade reporter and partner reference data.',
     },
     {
       reporterCode: 158,
       reporterDesc: 'Taiwan, Province of China',
       primaryValueUsd: 20,
+      classificationCode: 'H6',
       referenceCaveat: 'This code is listed as a partner only in UN Comtrade reference data.',
     },
-    { reporterCode: 76, reporterDesc: 'Brazil', primaryValueUsd: 10 },
+    { reporterCode: 76, reporterDesc: 'Brazil', primaryValueUsd: 10, classificationCode: 'H6' },
   ]);
   expect(text).toContain('**Unlisted area** (code 999)');
   expect(text).toContain('listed as a partner only');
@@ -195,9 +220,14 @@ it('keeps conflicting and missing values unresolved even when a later duplicate 
   const { output, text } = await runRanking();
   expect(output.totalValueUsd).toBeUndefined();
   expect(output.reporters).toEqual([
-    { reporterCode: 490, reporterDesc: 'Other Asia, nes', primaryValueUsd: 0 },
-    { reporterCode: 76, reporterDesc: 'Brazil' },
-    { reporterCode: 842, reporterDesc: 'USA' },
+    {
+      reporterCode: 490,
+      reporterDesc: 'Other Asia, nes',
+      primaryValueUsd: 0,
+      classificationCode: 'H6',
+    },
+    { reporterCode: 76, reporterDesc: 'Brazil', classificationCode: 'H6' },
+    { reporterCode: 842, reporterDesc: 'USA', classificationCode: 'H6' },
   ]);
   expect(text).toContain('**Other Asia, nes** (code 490)\n- Value: 0 USD');
   expect(text).toContain('missing or conflicting trade values');
@@ -211,7 +241,13 @@ it('preserves a measured total of zero and omits shares', async () => {
   const { output, text } = await runRanking({ ...args, limit: 99 });
   expect(output.totalValueUsd).toBe(0);
   expect(output.reporters).toEqual([
-    { reporterCode: 76, reporterDesc: 'Brazil', primaryValueUsd: 0, rank: 1 },
+    {
+      reporterCode: 76,
+      reporterDesc: 'Brazil',
+      primaryValueUsd: 0,
+      rank: 1,
+      classificationCode: 'H6',
+    },
   ]);
   expect(text).toContain('**Total value of retrieved reporting areas:** 0 USD');
   expect(text).not.toContain('- Share:');
@@ -267,7 +303,14 @@ it('serves a monthly bilateral SITC ranking and filters nonmatching trade dimens
     cmdCode: '071',
   });
   expect(output.reporters).toEqual([
-    { reporterCode: 76, reporterDesc: 'Brazil', primaryValueUsd: 40, rank: 1, sharePercent: 100 },
+    {
+      reporterCode: 76,
+      reporterDesc: 'Brazil',
+      primaryValueUsd: 40,
+      rank: 1,
+      sharePercent: 100,
+      classificationCode: 'S4',
+    },
   ]);
   expect(text).toContain('202301 | S4 071 | flowCode: X | partnerCode: 276');
 });
@@ -323,6 +366,67 @@ it('returns an empty ranking for no matching classification or period and applie
   expect(text).not.toContain('Total value');
 });
 
+it('omits partner counterpart hints on non-empty rankings', async () => {
+  stubTrade([{ ...aggregate(76, 40), partnerCode: 840 }]);
+  const nonEmpty = await runRanking({ ...args, partner_code: 840 });
+  expect(nonEmpty.output.totalReporters).toBe(1);
+  expect(nonEmpty.output.coverageNotice).not.toContain('Retry with partner_code');
+  expect(nonEmpty.text).not.toContain('Retry with partner_code');
+});
+
+it('omits partner counterpart hints on truncated empty rankings', async () => {
+  stubTrade(Array.from({ length: 500 }, () => ({ ...aggregate(97, 900), partnerCode: 840 })));
+  const truncatedEmpty = await runRanking({ ...args, partner_code: 840 });
+  expect(truncatedEmpty.output).toMatchObject({
+    reporters: [],
+    totalReporters: 0,
+    truncated: true,
+  });
+  expect(truncatedEmpty.output.coverageNotice).not.toContain('Retry with partner_code');
+  expect(truncatedEmpty.text).not.toContain('Retry with partner_code');
+});
+
+it('leads coverageNotice with the partner counterpart hint on untruncated empty rankings', async () => {
+  stubTrade([]);
+  const lookup = vi.spyOn(getComtradeReferenceService(), 'getReporterStatus').mockReturnValue({
+    referenceStatus: 'partner_only',
+    name: 'United States of America',
+    suggestedReporterCode: 842,
+    suggestionBasis: 'iso3',
+    suggestedReporterName: 'USA',
+  });
+  const { output, text } = await runRanking({
+    flow_code: 'X',
+    period: '2023',
+    partner_code: 840,
+    cmd_code: '283691',
+  });
+  expect(lookup).toHaveBeenCalledWith(840, ['2023'], 'partner');
+  const hint =
+    'Partner 840 (United States of America) shares its ISO-3 identity with 842 (USA). Retry with partner_code 842.';
+  expect(output.coverageNotice.startsWith(hint)).toBe(true);
+  expect(output.coverageNotice.indexOf(hint)).toBeLessThan(
+    output.coverageNotice.indexOf('comtrade_get_data_availability'),
+  );
+  expect(text).toContain(hint);
+});
+
+it('leads coverageNotice with period-validity partner hint for expired partner 356 in 2023', async () => {
+  stubTrade([]);
+  vi.spyOn(getComtradeReferenceService(), 'getReporterStatus').mockReturnValue({
+    referenceStatus: 'reporter',
+    name: 'India (...1974)',
+    suggestedReporterCode: 699,
+    suggestionBasis: 'iso3',
+    suggestedReporterName: 'India',
+  });
+  const { output, text } = await runRanking({ ...args, partner_code: 356 });
+  const hint =
+    'Partner 356 (India (...1974)) is not valid for the requested period in UN Comtrade reference data; 699 (India) shares its ISO-3 identity. Retry with partner_code 699.';
+  expect(output.coverageNotice.startsWith(hint)).toBe(true);
+  expect(text).toContain(hint);
+});
+
 it.each([
   { cmd_code: 'AG2' },
   { cmd_code: 'AG3', classification: 'S4' },
@@ -337,7 +441,10 @@ it.each([
   { offset: 100 },
 ])('rejects invalid input before sending a request (%o)', async (invalid) => {
   const fetch = stubTrade([]);
-  const result = await runToolContract(getTopReportersTool, { ...args, ...invalid });
+  const result = await runToolContract(getTopReportersTool, {
+    ...args,
+    ...invalid,
+  } as unknown as z.input<typeof getTopReportersTool.input>);
   expect(result.isError).toBe(true);
   expect(result.structuredContent).toMatchObject({
     error: { code: JsonRpcErrorCode.InvalidParams },
@@ -457,4 +564,386 @@ it('preserves the final failure after multiple preview attempts', async () => {
     },
   });
   expect(JSON.stringify(result.content)).toContain(hint);
+});
+
+describe('HS edition coverage and !truncated fold-in (#88)', () => {
+  const HS_CATALOG_ROWS: Record<string, { id: string; text: string }[]> = {
+    'H0.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '010119', text: 'Horses, live' },
+      { id: '854140', text: 'Photosensitive semiconductor devices' },
+    ],
+    'H1.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '010119', text: 'Horses, live' },
+      { id: '854140', text: 'Photosensitive semiconductor devices' },
+    ],
+    'H2.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854140', text: 'Photosensitive semiconductor devices' },
+    ],
+    'H3.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854140', text: 'Photosensitive semiconductor devices' },
+    ],
+    'H4.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854140', text: 'Photosensitive semiconductor devices' },
+    ],
+    'H5.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854140', text: 'Photosensitive semiconductor devices' },
+    ],
+    'H6.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854143', text: 'Photovoltaic cells assembled in modules' },
+    ],
+  };
+
+  beforeEach(() => {
+    initComtradeMetaService(config, storage);
+  });
+
+  function stubRouted(options: {
+    preview: string | object;
+    getDA?: string | object | (() => Promise<Response>);
+    failCatalog?: string;
+    hangCatalog?: boolean;
+    onCatalogStart?: () => void;
+  }) {
+    const calls = { preview: 0, getDA: 0, catalogs: 0, getDAUrls: [] as URL[] };
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      if (
+        url.pathname.startsWith('/public/v1/preview/') ||
+        url.pathname.startsWith('/data/v1/get/')
+      ) {
+        calls.preview++;
+        return typeof options.preview === 'string'
+          ? new Response(options.preview, { headers: { 'content-type': 'application/json' } })
+          : Response.json(options.preview);
+      }
+      if (url.pathname.startsWith('/public/v1/getDA/')) {
+        calls.getDA++;
+        calls.getDAUrls.push(url);
+        if (typeof options.getDA === 'function') return options.getDA();
+        if (typeof options.getDA === 'string') {
+          return new Response(options.getDA, { headers: { 'content-type': 'application/json' } });
+        }
+        return Response.json(options.getDA ?? { data: [] });
+      }
+      if (url.pathname.startsWith('/files/v1/app/reference/')) {
+        const file = url.pathname.split('/').at(-1) ?? '';
+        if (file === 'QuantityUnits.json') {
+          return Response.json({
+            results: [
+              { qtyCode: 5, qtyAbbr: 'u', qtyDescription: 'Number of items' },
+              { qtyCode: 8, qtyAbbr: 'kg', qtyDescription: 'Weight in kilograms' },
+            ],
+          });
+        }
+        calls.catalogs++;
+        if (options.hangCatalog) {
+          options.onCatalogStart?.();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+        }
+        if (options.failCatalog === file) return new Response('not found', { status: 404 });
+        const rows = HS_CATALOG_ROWS[file];
+        if (rows) return Response.json({ results: rows });
+      }
+      throw new Error(`Unexpected fetch ${url.pathname}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return { calls, fetchMock };
+  }
+
+  it('does not falsely assert no matching reporting areas when a truncated 500-row slice filters to 0 (!truncated fold-in)', async () => {
+    stubRouted({
+      preview: {
+        count: 500,
+        data: Array.from({ length: 500 }, () => aggregate(97, 900)),
+      },
+    });
+    const { output, text } = await runRanking({ ...args, cmd_code: '090111' });
+    expect(output).toMatchObject({ reporters: [], totalReporters: 0, truncated: true });
+    expect(output.coverageNotice).not.toContain('No matching reporting areas were returned');
+    expect(output.coverageNotice).not.toContain('Use comtrade_get_data_availability');
+    expect(text).not.toContain('No matching reporting areas were returned');
+  });
+
+  it('surfaces classificationCode and eligible reportersInOtherEditions for 854143 in 2022 (#88 repro 1)', async () => {
+    const { calls } = stubRouted({
+      preview: readPreviewFixture('preview-88-top-reporters-2022-854143-x.json'),
+      getDA: readMetaFixture('getDA-C-A-HS-2022.json'),
+    });
+    // Mark all retrieved areas as valid non-group reporters except 0, 97, 975 (and 490 is group-retained).
+    vi.spyOn(getComtradeReferenceService(), 'getCountryByCode').mockImplementation((code) => {
+      const known = areas.find((a) => a.id === code);
+      if (known) return known;
+      return { id: code, name: `Area ${code}`, isGroup: false, validAsReporter: true };
+    });
+
+    const { output, text } = await runRanking({
+      flow_code: 'X',
+      period: '2022',
+      cmd_code: '854143',
+      limit: 5,
+    });
+    expect(calls.preview).toBe(1);
+    expect(calls.getDA).toBe(1);
+    expect(calls.getDAUrls[0]?.pathname).toBe('/public/v1/getDA/C/A/HS');
+    expect(calls.getDAUrls[0]?.searchParams.get('period')).toBe('2022');
+    expect(output.reporters).toHaveLength(5);
+    expect(output.reporters.every((r) => r.classificationCode === 'H6')).toBe(true);
+    expect(text).toContain('- Classification: H6');
+
+    const other = output.reportersInOtherEditions;
+    expect(other).toBeDefined();
+    expect(other?.map((g) => g.classificationCode)).toEqual(['H2', 'H3', 'H4', 'H5']);
+    const totalOmitted = other?.reduce((sum, g) => sum + g.reporterCodes.length, 0);
+    expect(totalOmitted).toBe(54);
+    const h5 = other?.find((g) => g.classificationCode === 'H5');
+    expect(h5?.reporterCodes).toContain(490);
+    for (const group of other ?? []) {
+      expect(group.reporterCodes).not.toContain(0);
+      expect(group.reporterCodes).not.toContain(97);
+      expect(group.reporterCodes).not.toContain(975);
+      expect(group.reporterCodes).toEqual([...group.reporterCodes].sort((a, b) => a - b));
+      expect(text).toContain(group.classificationCode);
+      for (const code of group.reporterCodes) {
+        expect(text).toContain(String(code));
+      }
+    }
+    expect(output.coverageNotice).toContain('H6');
+    expect(output.coverageNotice).toContain('54');
+  });
+
+  it('excludes overlapping groups 97 and 975 while retaining 490 for 854143 in 2021 (#88 repro 2)', async () => {
+    const { calls } = stubRouted({
+      preview: readPreviewFixture('preview-88-top-reporters-2021-854143-x.json'),
+      getDA: readMetaFixture('getDA-C-A-HS-2021.json'),
+    });
+    vi.spyOn(getComtradeReferenceService(), 'getCountryByCode').mockImplementation((code) => {
+      const known = areas.find((a) => a.id === code);
+      if (known) return known;
+      if (code === 268) return { id: 268, name: 'Georgia', isGroup: false, validAsReporter: true };
+      return { id: code, name: `Area ${code}`, isGroup: false, validAsReporter: true };
+    });
+
+    const { output, text } = await runRanking({
+      flow_code: 'X',
+      period: '2021',
+      cmd_code: '854143',
+    });
+    expect(calls.preview).toBe(1);
+    expect(calls.getDA).toBe(1);
+    expect(output.reporters).toEqual([
+      expect.objectContaining({
+        reporterCode: 268,
+        reporterDesc: 'Georgia',
+        rank: 1,
+        sharePercent: 100,
+        classificationCode: 'H6',
+      }),
+    ]);
+    const other = output.reportersInOtherEditions;
+    const allOmitted = other?.flatMap((g) => g.reporterCodes) ?? [];
+    expect(allOmitted).toHaveLength(169);
+    expect(allOmitted).not.toContain(97);
+    expect(allOmitted).not.toContain(975);
+    expect(allOmitted).toContain(490);
+    expect(output.coverageNotice).toContain('169');
+    expect(text).toContain('490');
+  });
+
+  it('reports 168 eligible omitted areas on empty 010119 in 2022, replaces availability pointer, and keeps #91 partner hint first (#88 repro 3)', async () => {
+    vi.useFakeTimers();
+    const runPaged = async (input: z.input<typeof getTopReportersTool.input>) => {
+      const pending = runRanking(input);
+      await vi.runAllTimersAsync();
+      return pending;
+    };
+    const { calls } = stubRouted({
+      preview: readPreviewFixture('preview-88-top-reporters-2022-010119-x.json'),
+      getDA: readMetaFixture('getDA-C-A-HS-2022.json'),
+    });
+    vi.spyOn(getComtradeReferenceService(), 'getCountryByCode').mockImplementation((code) => {
+      const known = areas.find((a) => a.id === code);
+      if (known) return known;
+      return { id: code, name: `Area ${code}`, isGroup: false, validAsReporter: true };
+    });
+
+    const emptyWorld = await runPaged({
+      flow_code: 'X',
+      period: '2022',
+      cmd_code: '010119',
+    });
+    expect(calls.getDA).toBe(1);
+    const other = emptyWorld.output.reportersInOtherEditions;
+    expect(other?.map((g) => g.classificationCode)).toEqual(['H2', 'H3', 'H4', 'H5', 'H6']);
+    expect(other?.flatMap((g) => g.reporterCodes)).toHaveLength(168);
+    expect(emptyWorld.output.coverageNotice).toContain('H0, H1');
+    expect(emptyWorld.output.coverageNotice).toContain('168');
+    expect(emptyWorld.output.coverageNotice).not.toContain('Use comtrade_get_data_availability');
+
+    // With partner-only partner 840: #91 counterpart hint still comes FIRST
+    vi.spyOn(getComtradeReferenceService(), 'getReporterStatus').mockReturnValue({
+      referenceStatus: 'partner_only',
+      name: 'United States of America',
+      suggestedReporterCode: 842,
+      suggestionBasis: 'iso3',
+      suggestedReporterName: 'USA',
+    });
+    const withPartnerHint = await runPaged({
+      flow_code: 'X',
+      period: '2022',
+      cmd_code: '010119',
+      partner_code: 840,
+    });
+    const hint =
+      'Partner 840 (United States of America) shares its ISO-3 identity with 842 (USA). Retry with partner_code 842.';
+    expect(withPartnerHint.output.coverageNotice.startsWith(hint)).toBe(true);
+    expect(withPartnerHint.output.coverageNotice).toContain('H0, H1');
+    expect(withPartnerHint.output.coverageNotice).toContain('168');
+    expect(withPartnerHint.output.coverageNotice).not.toContain(
+      'Use comtrade_get_data_availability',
+    );
+  });
+
+  it('makes 0 getDA calls for universal code 090111, unlisted code, TOTAL, SITC, and explicit H6, and forwards freqCode M for monthly periods (#88)', async () => {
+    vi.useFakeTimers();
+    const runPaged = async (input: z.input<typeof getTopReportersTool.input>) => {
+      const pending = runRanking(input);
+      await vi.runAllTimersAsync();
+      return pending;
+    };
+    const universal = stubRouted({
+      preview: { count: 1, data: [{ ...aggregate(76, 50), cmdCode: '090111' }] },
+      getDA: { data: [] },
+    });
+    const uRes = await runPaged({ flow_code: 'X', period: '2023', cmd_code: '090111' });
+    expect(universal.calls.getDA).toBe(0);
+    expect(uRes.output).not.toHaveProperty('reportersInOtherEditions');
+
+    const unlisted = stubRouted({
+      preview: { count: 0, data: [] },
+      getDA: { data: [] },
+    });
+    await runPaged({ flow_code: 'X', period: '2023', cmd_code: '999998' });
+    expect(unlisted.calls.getDA).toBe(0);
+
+    const total = stubRouted({
+      preview: { count: 1, data: [{ ...aggregate(76, 50), cmdCode: 'TOTAL' }] },
+      getDA: { data: [] },
+    });
+    await runPaged({ flow_code: 'X', period: '2023' });
+    expect(total.calls.getDA).toBe(0);
+    expect(total.calls.catalogs).toBe(0);
+
+    const sitc = stubRouted({
+      preview: {
+        count: 1,
+        data: [{ ...aggregate(76, 50), classificationCode: 'S4', cmdCode: '071' }],
+      },
+      getDA: { data: [] },
+    });
+    await runPaged({ flow_code: 'X', period: '2023', classification: 'S4', cmd_code: '071' });
+    expect(sitc.calls.getDA).toBe(0);
+    expect(sitc.calls.catalogs).toBe(0);
+
+    settings.subscriptionKey = 'test-key';
+    const explicit = stubRouted({
+      preview: { count: 1, data: [{ ...aggregate(76, 50), cmdCode: '854143' }] },
+      getDA: { data: [] },
+    });
+    await runPaged({ flow_code: 'X', period: '2023', classification: 'H6', cmd_code: '854143' });
+    expect(explicit.calls.getDA).toBe(0);
+    expect(explicit.calls.catalogs).toBe(0);
+    settings.subscriptionKey = '';
+
+    // Monthly period forwards freqCode M
+    const monthly = stubRouted({
+      preview: {
+        count: 1,
+        data: [{ ...aggregate(76, 50), period: 202201, cmdCode: '854143' }],
+      },
+      getDA: {
+        data: [
+          { reporterCode: 76, period: 202201, freqCode: 'M', classificationCode: 'H6' },
+          { reporterCode: 490, period: 202201, freqCode: 'M', classificationCode: 'H5' },
+        ],
+      },
+    });
+    const mRes = await runPaged({ flow_code: 'X', period: '202201', cmd_code: '854143' });
+    expect(monthly.calls.getDA).toBe(1);
+    expect(monthly.calls.getDAUrls[0]?.pathname).toBe('/public/v1/getDA/C/M/HS');
+    expect(monthly.calls.getDAUrls[0]?.searchParams.get('period')).toBe('202201');
+    expect(mRes.output).toMatchObject({
+      reportersInOtherEditions: [{ classificationCode: 'H5', reporterCodes: [490] }],
+    });
+  });
+
+  it('degrades cleanly on catalog/getDA failure while keeping ranks/shares, and propagates caller cancellation (#88)', async () => {
+    vi.useFakeTimers();
+    const runPaged = async (input: z.input<typeof getTopReportersTool.input>) => {
+      const pending = runRanking(input);
+      await vi.runAllTimersAsync();
+      return pending;
+    };
+    const failedCatalog = stubRouted({
+      preview: { count: 1, data: [{ ...aggregate(76, 50), cmdCode: '854143' }] },
+      failCatalog: 'H5.json',
+    });
+    const catRes = await runPaged({ flow_code: 'X', period: '2023', cmd_code: '854143' });
+    expect(failedCatalog.calls.getDA).toBe(0);
+    expect(catRes.output.reporters).toEqual([
+      expect.objectContaining({ reporterCode: 76, rank: 1, sharePercent: 100 }),
+    ]);
+    expect(catRes.output.coverageNotice).toMatch(/did not complete/i);
+
+    // getDA failure degrades cleanly
+    initComtradeReferenceService(config, storage);
+    vi.spyOn(getComtradeReferenceService(), 'getCountryByCode').mockImplementation((code) =>
+      areas.find((a) => a.id === code),
+    );
+    stubRouted({
+      preview: { count: 1, data: [{ ...aggregate(76, 50), cmdCode: '854143' }] },
+      getDA: async () => new Response('malformed', { status: 400 }),
+    });
+    const daRes = await runPaged({ flow_code: 'X', period: '2023', cmd_code: '854143' });
+    expect(daRes.output.reporters).toEqual([
+      expect.objectContaining({ reporterCode: 76, rank: 1, sharePercent: 100 }),
+    ]);
+    expect(daRes.output.coverageNotice).toMatch(/did not complete/i);
+
+    // Caller cancellation propagates during edition check
+    initComtradeDataService(config, storage);
+    initComtradeReferenceService(config, storage);
+    vi.spyOn(getComtradeReferenceService(), 'getCountryByCode').mockImplementation((code) =>
+      areas.find((a) => a.id === code),
+    );
+    const started = Promise.withResolvers<void>();
+    stubRouted({
+      preview: { count: 1, data: [{ ...aggregate(76, 50), cmdCode: '854143' }] },
+      hangCatalog: true,
+      onCatalogStart: () => started.resolve(),
+    });
+    const controller = new AbortController();
+    const pending = runToolContract(
+      getTopReportersTool,
+      { flow_code: 'X', period: '2023', cmd_code: '854143' },
+      { context: { signal: controller.signal } },
+    );
+    await started.promise;
+    controller.abort();
+    const cancelled = await pending;
+    expect(cancelled.isError).toBe(true);
+    expect(cancelled.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+  });
 });

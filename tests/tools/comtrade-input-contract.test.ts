@@ -47,6 +47,11 @@ beforeEach(() => {
     {} as Parameters<typeof initComtradeReferenceService>[0],
     {} as Parameters<typeof initComtradeReferenceService>[1],
   );
+  initComtradeMetaService(
+    {} as Parameters<typeof initComtradeMetaService>[0],
+    {} as Parameters<typeof initComtradeMetaService>[1],
+  );
+  vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -61,11 +66,12 @@ it('characterizes scalar reporters, annual defaults, and World requests', async 
       period: ['2022'],
       partner_code: 0,
     }),
-    createMockContext(),
+    createMockContext({ errors: getTradeFlowsTool.errors }),
   );
   expect(spy).toHaveBeenCalledWith(
     expect.objectContaining({ reporterCode: 842, partnerCode: 0, freqCode: 'A', cmdCode: 'TOTAL' }),
     expect.anything(),
+    expect.any(Number),
   );
 });
 
@@ -119,7 +125,7 @@ it('normalizes supported casing and blank goods selectors before requesting', as
       classification: ' s4 ',
       cmd_code: [' ', ' ag2 ', ' total '],
     }),
-    createMockContext(),
+    createMockContext({ errors: getTradeFlowsTool.errors }),
   );
   expect(spy).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -130,6 +136,7 @@ it('normalizes supported casing and blank goods selectors before requesting', as
       cmdCode: 'AG2,TOTAL',
     }),
     expect.anything(),
+    expect.any(Number),
   );
 });
 
@@ -153,9 +160,13 @@ it('infers monthly partner requests', async () => {
   });
   await getTopPartnersTool.handler(
     getTopPartnersTool.input.parse({ reporter_code: 842, flow_code: 'M', period: '202503' }),
-    createMockContext(),
+    createMockContext({ errors: getTopPartnersTool.errors }),
   );
-  expect(spy).toHaveBeenCalledWith(expect.objectContaining({ freqCode: 'M' }), expect.anything());
+  expect(spy).toHaveBeenCalledWith(
+    expect.objectContaining({ freqCode: 'M' }),
+    expect.anything(),
+    expect.any(Number),
+  );
 });
 
 it.each(['202500', '202513', '2025-03', '2025031'])(
@@ -219,7 +230,7 @@ it.each([
     }
   },
 );
-it.each([
+it.each<[Parameters<typeof resolveFrequency>[0], 'A' | 'M', boolean]>([
   [{}, 'A', true],
   [{ freq: 'M' }, 'M', true],
   [{ period: '2024' }, 'A', true],
@@ -233,7 +244,7 @@ it.each([
   [{ period: ['202401'], freq: 'A' }, 'A', false],
   [{ period: '2024', freq: 'M' }, 'M', false],
   [{ period: ['202401'], freq: 'M' }, 'M', true],
-] as const)('resolves frequency %j to %s, accepted: %s', (input, frequency, accepted) => {
+])('resolves frequency %j to %s, accepted: %s', (input, frequency, accepted) => {
   expect(resolveFrequency(input)).toBe(frequency);
   expect(periodsMatchFrequency(input)).toBe(accepted);
 });
@@ -356,6 +367,7 @@ it.each([
     expect(spy).toHaveBeenCalledWith(
       expect.objectContaining({ classificationCode: classification, cmdCode: code }),
       expect.anything(),
+      expect.any(Number),
     );
   },
 );
@@ -379,6 +391,7 @@ it.each(['B4', 'B5'])(
     expect(spy).toHaveBeenCalledWith(
       expect.objectContaining({ classificationCode: classification }),
       expect.anything(),
+      expect.any(Number),
     );
   },
 );
@@ -463,6 +476,7 @@ it('wires normalized balance codes and frequency, services blank omission, and a
     expect(meta).toHaveBeenLastCalledWith(
       expect.objectContaining({ classificationCode: expected }),
       expect.anything(),
+      expect.any(Number),
     );
   }
   expect(getDataAvailabilityTool.input.safeParse({ classification: 'X/Y' }).success).toBe(false);
@@ -483,25 +497,20 @@ it('catalog searches take any positive limit and a non-negative integer offset',
   }
 });
 it('forwards service reasons and recovery on both tool surfaces', async () => {
-  const tools = [
-    getTradeFlowsTool,
-    getTradeBalanceTool,
-    getServicesTradeTool,
-    getTopPartnersTool,
-  ] as const;
   const spy = vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData');
-  for (const definition of tools) {
+  async function verifyServiceErrors<
+    T extends
+      | typeof getTradeFlowsTool
+      | typeof getTradeBalanceTool
+      | typeof getServicesTradeTool
+      | typeof getTopPartnersTool,
+  >(definition: T, args: z.input<T['input']>) {
     for (const error of definition.errors ?? []) {
       // Tool-thrown reasons (no_data, partner_only_reporter) are not forwarded from the service.
-      if (error.thrownBy !== 'service') continue;
+      if (!('thrownBy' in error) || error.thrownBy !== 'service') continue;
       spy.mockRejectedValue(
         new McpError(error.code, 'Comtrade query failed.', { reason: error.reason }),
       );
-      const args = {
-        reporter_code: 842,
-        ...(definition !== getTradeBalanceTool && { flow_code: 'X' }),
-        period: definition === getTopPartnersTool ? '2022' : ['2022'],
-      };
       const result = await runToolContract(definition, args);
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
@@ -513,6 +522,22 @@ it('forwards service reasons and recovery on both tool surfaces', async () => {
       expect(JSON.stringify(result.content)).toContain(error.recovery);
     }
   }
+  await verifyServiceErrors(getTradeFlowsTool, {
+    reporter_code: 842,
+    flow_code: 'X',
+    period: ['2022'],
+  });
+  await verifyServiceErrors(getTradeBalanceTool, { reporter_code: 842, period: ['2022'] });
+  await verifyServiceErrors(getServicesTradeTool, {
+    reporter_code: 842,
+    flow_code: 'X',
+    period: ['2022'],
+  });
+  await verifyServiceErrors(getTopPartnersTool, {
+    reporter_code: 842,
+    flow_code: 'X',
+    period: '2022',
+  });
 });
 
 it.each([
@@ -570,3 +595,146 @@ it.each([
     expect(definition.input.safeParse({ ...args, classification: 'H7' }).success).toBe(false);
   },
 );
+
+it('characterizes pre-change reporter_code acceptance and rejection across availability and flows', async () => {
+  initComtradeMetaService(
+    {} as Parameters<typeof initComtradeMetaService>[0],
+    {} as Parameters<typeof initComtradeMetaService>[1],
+  );
+  const metaSpy = vi
+    .spyOn(ComtradeMetaService.prototype, 'getDataAvailability')
+    .mockResolvedValue([]);
+  const flowSpy = vi
+    .spyOn(ComtradeDataService.prototype, 'fetchTradeData')
+    .mockResolvedValue({ records: [], totalCount: 0, truncated: false });
+
+  for (const [reporter_code, expected] of [
+    [152, 152],
+    ['152', 152],
+    [' 152 ', 152],
+  ] as const) {
+    const run = await runToolContract(getDataAvailabilityTool, { reporter_code });
+    expect(run.isError).not.toBe(true);
+    expect(metaSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reporterCode: expected }),
+      expect.anything(),
+      expect.any(Number),
+    );
+  }
+  for (const reporter_code of ['', -1, 1000, '152.5', '152,32']) {
+    const run = await runToolContract(getDataAvailabilityTool, { reporter_code });
+    expect(run.isError).toBe(true);
+  }
+
+  for (const [reporter_code, expected] of [
+    [152, 152],
+    [
+      [152, 32],
+      [152, 32],
+    ],
+    [
+      ['152', 32],
+      [152, 32],
+    ],
+    ['[152, 32]', [152, 32]],
+  ] as const) {
+    const run = await runToolContract(getTradeFlowsTool, {
+      reporter_code,
+      flow_code: 'M',
+      period: ['2022'],
+    });
+    expect(run.isError).not.toBe(true);
+    expect(flowSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reporterCode: expected }),
+      expect.anything(),
+      expect.any(Number),
+    );
+  }
+  for (const reporter_code of ['', [], -1, 1000, '152.5', '152,32']) {
+    const run = await runToolContract(getTradeFlowsTool, {
+      reporter_code,
+      flow_code: 'M',
+      period: ['2022'],
+    });
+    expect(run.isError).toBe(true);
+  }
+});
+
+it('accepts identical single/quoted/array reporter_code shapes on both availability and flows while preserving anyOf and caps', async () => {
+  initComtradeMetaService(
+    {} as Parameters<typeof initComtradeMetaService>[0],
+    {} as Parameters<typeof initComtradeMetaService>[1],
+  );
+  const metaSpy = vi
+    .spyOn(ComtradeMetaService.prototype, 'getDataAvailability')
+    .mockResolvedValue([]);
+  const flowSpy = vi
+    .spyOn(ComtradeDataService.prototype, 'fetchTradeData')
+    .mockResolvedValue({ records: [], totalCount: 0, truncated: false });
+
+  const validCases = [
+    [152, 152],
+    ['152', 152],
+    [' 152 ', 152],
+    [
+      [152, 32],
+      [152, 32],
+    ],
+    [
+      ['152', 32],
+      [152, 32],
+    ],
+    ['[152, 32]', [152, 32]],
+  ] as const;
+
+  for (const [reporter_code, expected] of validCases) {
+    const availRun = await runToolContract(getDataAvailabilityTool, { reporter_code });
+    expect(availRun.isError).not.toBe(true);
+    expect(metaSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reporterCode: expected }),
+      expect.anything(),
+      expect.any(Number),
+    );
+
+    const flowRun = await runToolContract(getTradeFlowsTool, {
+      reporter_code,
+      flow_code: 'M',
+      period: ['2022'],
+    });
+    expect(flowRun.isError).not.toBe(true);
+    expect(flowSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reporterCode: expected }),
+      expect.anything(),
+      expect.any(Number),
+    );
+  }
+
+  for (const reporter_code of ['', [], -1, 1000, '152.5', '152,32']) {
+    expect((await runToolContract(getDataAvailabilityTool, { reporter_code })).isError).toBe(true);
+    expect(
+      (
+        await runToolContract(getTradeFlowsTool, {
+          reporter_code,
+          flow_code: 'M',
+          period: ['2022'],
+        })
+      ).isError,
+    ).toBe(true);
+  }
+
+  const availSchema = z.toJSONSchema(getDataAvailabilityTool.input, { io: 'input' }).properties
+    ?.reporter_code as { anyOf?: Array<{ type?: string; maxItems?: number }> };
+  expect(availSchema.anyOf).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: 'integer' }),
+      expect.objectContaining({ type: 'array' }),
+    ]),
+  );
+  const availArrayBranch = availSchema.anyOf?.find((branch) => branch.type === 'array');
+  expect(availArrayBranch).not.toHaveProperty('maxItems');
+  expect(
+    getDataAvailabilityTool.input.safeParse({
+      reporter_code: Array.from({ length: 250 }, (_, i) => i + 1),
+    }).success,
+  ).toBe(true);
+});

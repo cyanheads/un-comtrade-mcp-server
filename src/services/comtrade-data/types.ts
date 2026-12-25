@@ -29,9 +29,7 @@ export interface TradeDataParams {
 
 /** Why a requested period was not served, in precedence order when one period fails more than once. */
 export type TradePeriodFailureReason =
-  | 'rate_limited'
-  | 'upstream_unavailable'
-  | 'deadline_exceeded';
+  'rate_limited' | 'upstream_unavailable' | 'deadline_exceeded';
 
 /** A requested period whose request failed transiently; the call still returns the periods that completed. */
 export interface TradePeriodFailure {
@@ -72,12 +70,14 @@ export interface TradeFlowRecord {
   fobvalue?: number;
   /** Gross weight in kg; absent when not reported (0 beside a positive trade value). */
   grossWgt?: number;
+  /** Whether UN Comtrade summed this row from more detailed records, absent when not supplied. */
+  isAggregate?: boolean;
   isNetWgtEstimated?: boolean;
   /** Whether the row is in the scheme the reporter originally used (false: converted by UN Comtrade). */
   isOriginalClassification?: boolean;
   /** Upstream estimation flags, absent when not supplied. */
   isQtyEstimated?: boolean;
-  /** Whether directly reported (true) or estimated/aggregated (false). */
+  /** UN Comtrade's isReported flag. false does not mean estimated: with isAggregate: true it is a sum of more detailed records; false with isAggregate: false also occurs (mostly in older data) and UN Comtrade does not say why. isQtyEstimated and isNetWgtEstimated mark estimates. */
   isReported?: boolean;
   /** Net weight in kg; absent when not reported (0 beside a positive trade value). */
   netWgt?: number;

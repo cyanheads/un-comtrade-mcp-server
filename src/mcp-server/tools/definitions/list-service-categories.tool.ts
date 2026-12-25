@@ -39,7 +39,7 @@ type CategoryRow = z.infer<typeof categorySchema>;
 export const listServiceCategoriesTool = tool('comtrade_list_service_categories', {
   title: 'List Service Trade Categories (EB)',
   description:
-    'List service trade categories from the combined EB catalog, including numeric EBOPS and SDMX codes. Returns category codes, descriptions, parent codes, and the EBOPS scheme catalogs that list each code: EB10 (EBOPS 2010), EB10S (EBOPS 2010 SDMX codes), EB02 (EBOPS 2002). Search by keyword or by several terms in any order, or browse direct children of a parent code; "200" lists the EB10 and EB02 top levels. Use the returned id as service_code in comtrade_get_services_trade. Code 3 is transport; SA is manufacturing services. Each page holds up to limit categories; continue with nextOffset using the same query and parent_code.',
+    'List service trade categories from the combined EB catalog, including numeric EBOPS and SDMX codes. Returns category codes, descriptions, parent codes, and the EBOPS scheme catalogs that list each code: EB10 (EBOPS 2010), EB10S (EBOPS 2010 SDMX codes), EB02 (EBOPS 2002). Search by keyword or by several terms in any order (ignoring case, accents, curly quotes, Unicode dashes, and &/and differences), or browse direct children of a parent code; "200" lists the EB10 and EB02 top levels. Use the returned id as service_code in comtrade_get_services_trade. Code 3 is transport; SA is manufacturing services. Each page holds up to limit categories; continue with nextOffset using the same query and parent_code.',
   annotations: { readOnlyHint: true, openWorldHint: false },
 
   input: z.object({
@@ -48,10 +48,11 @@ export const listServiceCategoriesTool = tool('comtrade_list_service_categories'
       .trim()
       .optional()
       .describe(
-        'Description keyword, phrase, whitespace-separated terms, or category code prefix. Description terms match case-insensitively in any order. Codes compare case-insensitively and keep their dots. Examples: "transport", "SA", "3.1", "insurance pension". Omit, or leave blank, to list all EB categories.',
+        'Description keyword, phrase, terms (separated by whitespace or /), or category code prefix. Text matching folds case, accents, curly quotes, Unicode dashes, and &/and, trims edge punctuation on terms, and matches terms in any order. Codes compare case-insensitively and keep their dots. Examples: "transport", "SA", "3.1", "insurance pension". Omit, or leave blank, to list all EB categories.',
       ),
     parent_code: z
       .string()
+      .trim()
       .optional()
       .describe(
         'Return direct children of this EB category code. Examples: "3" for transport sub-categories, "3.1" for sea transport sub-categories, or "200" for the EB10 and EB02 top-level categories.',

@@ -1,0 +1,29 @@
+{
+  "elapsedTime": "2.68 secs",
+  "count": 1,
+  "data": [
+    {
+      "datasetCode": 20842201201153100,
+      "typeCode": "S",
+      "freqCode": "A",
+      "period": 2012,
+      "reporterCode": 842,
+      "reporterISO": "USA",
+      "reporterDesc": "USA",
+      "classificationCode": "EB10",
+      "classificationSearchCode": "EB",
+      "isOriginalClassification": true,
+      "isExtendedFlowCode": false,
+      "isExtendedPartnerCode": true,
+      "isExtendedPartner2Code": false,
+      "isExtendedCmdCode": true,
+      "isExtendedCustomsCode": false,
+      "isExtendedMotCode": false,
+      "totalRecords": 10640,
+      "datasetChecksum": -1866584166,
+      "firstReleased": "2020-02-21T15:35:10.4833333",
+      "lastReleased": "2023-10-20T14:20:08.3866667"
+    }
+  ],
+  "error": ""
+}

@@ -3,6 +3,8 @@
  * @module tests/tools/get-top-partners.tool.test
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,11 +14,17 @@ import {
   initComtradeDataService,
   periodFailureError,
 } from '@/services/comtrade-data/comtrade-data-service.js';
+import { initComtradeMetaService } from '@/services/comtrade-meta/comtrade-meta-service.js';
 import {
   ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
+
+const META_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-meta');
+const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
+const readMetaFixture = (name: string) => readFileSync(join(META_FIXTURES, name), 'utf8');
+const readPreviewFixture = (name: string) => readFileSync(join(PREVIEW_FIXTURES, name), 'utf8');
 
 const settings = vi.hoisted(() => ({
   apiBaseUrl: 'https://comtradeapi.un.org',
@@ -125,8 +133,20 @@ describe('getTopPartnersTool', () => {
         name: 'Metropolitan France',
         suggestedReporterCode: 251,
         suggestionBasis: 'iso3',
+        suggestedReporterName: 'France',
       },
-      'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 shares its ISO-3 identity. Retry with reporter_code 251.',
+      'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 (France) shares its ISO-3 identity. Retry with reporter_code 251.',
+    ],
+    [
+      356,
+      {
+        referenceStatus: 'reporter',
+        name: 'India (...1974)',
+        suggestedReporterCode: 699,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'India',
+      },
+      'Reporter 356 (India (...1974)) is not valid for the requested period in UN Comtrade reference data; reporter 699 (India) shares its ISO-3 identity. Retry with reporter_code 699.',
     ],
     [
       158,
@@ -152,7 +172,7 @@ describe('getTopPartnersTool', () => {
         .spyOn(ComtradeReferenceService.prototype, 'getReporterStatus')
         .mockReturnValue(status as ReporterStatus);
       const result = await runToolContract(getTopPartnersTool, { ...args, reporter_code: code });
-      expect(lookup).toHaveBeenCalledWith(code);
+      expect(lookup).toHaveBeenCalledWith(code, [args.period]);
       expect(result.isError).not.toBe(true);
       const notice = (result.structuredContent as { notice?: string }).notice;
       expect(notice).toBe(
@@ -188,6 +208,8 @@ describe('getTopPartnersTool', () => {
       referenceStatus: 'partner_only',
       name: 'Metropolitan France',
       suggestedReporterCode: 251,
+      suggestionBasis: 'iso3',
+      suggestedReporterName: 'France',
     });
     const ctx = createMockContext({ errors: getTopPartnersTool.errors });
     const result = await getTopPartnersTool.handler(
@@ -355,7 +377,7 @@ describe('getTopPartnersTool', () => {
       truncated: false,
     };
     const blocks = getTopPartnersTool.format!(output);
-    expect(blocks[0].type).toBe('text');
+    expect(blocks[0]?.type).toBe('text');
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('| 2022 | HS TOTAL |');
     expect(text).toContain('reporterCode: 840');
@@ -493,7 +515,7 @@ describe('getTopPartnersTool upstream requests', () => {
   it('requests the as-reported HS preview route across all partners when classification is omitted', async () => {
     const result = await getTopPartnersTool.handler(
       getTopPartnersTool.input.parse({ reporter_code: 842, flow_code: 'X', period: '2022' }),
-      createMockContext(),
+      createMockContext({ errors: getTopPartnersTool.errors }),
     );
     expect(requests).toHaveLength(1);
     expect(requests[0]?.pathname).toBe('/public/v1/preview/C/A/HS');
@@ -553,5 +575,199 @@ describe('getTopPartnersTool upstream requests', () => {
     expect(getTopPartnersTool.input.safeParse({ ...args, classification: 'X9' }).success).toBe(
       false,
     );
+  });
+});
+
+describe('getTopPartnersTool HS edition diagnosis (#89) and classificationCode (#88)', () => {
+  const HS_CATALOG_ROWS: Record<string, { id: string; text: string }[]> = {
+    'H5.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854140', text: 'Photosensitive semiconductor devices' },
+    ],
+    'H6.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854143', text: 'Photovoltaic cells assembled in modules' },
+    ],
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useFakeTimers();
+    settings.subscriptionKey = '';
+    initComtradeDataService(mockConfig, mockStorage);
+    initComtradeReferenceService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function run(input: Parameters<typeof runToolContract<typeof getTopPartnersTool>>[1]) {
+    const pending = runToolContract(getTopPartnersTool, input);
+    await vi.runAllTimersAsync();
+    return pending;
+  }
+
+  it('surfaces top-level classificationCode when all returned rows agree and omits it when mixed or absent (#88)', async () => {
+    const chnFixture = readPreviewFixture('preview-88-top-partners-chn-2022-854143-x.json');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.startsWith('/public/v1/preview/')) {
+          return new Response(chnFixture, { headers: { 'content-type': 'application/json' } });
+        }
+        if (url.pathname.endsWith('/QuantityUnits.json')) {
+          return Response.json({
+            results: [
+              { qtyCode: 5, qtyAbbr: 'u', qtyDescription: 'Number of items' },
+              { qtyCode: 8, qtyAbbr: 'kg', qtyDescription: 'Weight in kilograms' },
+            ],
+          });
+        }
+        if (url.pathname.endsWith('/H6.json')) {
+          return Response.json({ results: HS_CATALOG_ROWS['H6.json'] });
+        }
+        throw new Error(`Unexpected fetch ${url.pathname}`);
+      }),
+    );
+    const uniform = await run({
+      reporter_code: 156,
+      flow_code: 'X',
+      period: '2022',
+      cmd_code: '854143',
+      limit: 3,
+    });
+    expect(uniform.isError).not.toBe(true);
+    expect(uniform.structuredContent).toMatchObject({ classificationCode: 'H6' });
+    const uniformText = uniform.content
+      .flatMap((b) => (b.type === 'text' ? [b.text] : []))
+      .join('\n');
+    expect(uniformText).toContain('H6');
+
+    // Mixed editions -> omitted
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        Response.json({
+          count: 2,
+          data: [
+            {
+              ...PARTNER_RECORDS[0],
+              classificationCode: 'H5',
+              motCode: 0,
+              customsCode: 'C00',
+              partner2Code: 0,
+            },
+            {
+              ...PARTNER_RECORDS[1],
+              classificationCode: 'H6',
+              motCode: 0,
+              customsCode: 'C00',
+              partner2Code: 0,
+            },
+          ],
+        }),
+      ),
+    );
+    const mixed = await run(args);
+    expect(mixed.structuredContent).not.toHaveProperty('classificationCode');
+
+    // World-only response still surfaces uniform classificationCode
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        Response.json({
+          count: 1,
+          data: [
+            {
+              ...PARTNER_RECORDS[2],
+              classificationCode: 'H6',
+              motCode: 0,
+              customsCode: 'C00',
+              partner2Code: 0,
+            },
+          ],
+        }),
+      ),
+    );
+    const worldOnly = await run(args);
+    expect(worldOnly.structuredContent).toMatchObject({
+      totalPartners: 0,
+      classificationCode: 'H6',
+    });
+  });
+
+  it('explains HS edition mismatch for empty China 2022 854140, skips getDA for partner-only 250, keeps availability for 090111, and degrades on failure (#89)', async () => {
+    const getda156 = readMetaFixture('getDA-C-A-HS-156-2021-2022.json');
+    const calls = { preview: 0, getDA: 0, catalogs: [] as string[] };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.startsWith('/public/v1/preview/')) {
+          calls.preview++;
+          return Response.json({ count: 0, data: [] });
+        }
+        if (url.pathname.startsWith('/public/v1/getDA/')) {
+          calls.getDA++;
+          return new Response(getda156, { headers: { 'content-type': 'application/json' } });
+        }
+        if (url.pathname.startsWith('/files/v1/app/reference/')) {
+          const file = url.pathname.split('/').at(-1) ?? '';
+          calls.catalogs.push(file);
+          const rows = HS_CATALOG_ROWS[file];
+          if (rows) return Response.json({ results: rows });
+        }
+        throw new Error(`Unexpected fetch ${url.pathname}`);
+      }),
+    );
+
+    const mismatch = await run({
+      reporter_code: 156,
+      flow_code: 'X',
+      period: '2022',
+      cmd_code: '854140',
+    });
+    expect(calls.preview).toBe(1);
+    expect(calls.getDA).toBe(1);
+    expect(calls.catalogs).toEqual(['H6.json']);
+    const notice = (mismatch.structuredContent as { notice?: string }).notice;
+    expect(notice).toBe(
+      'No partner data found for reporter 156, flow=X, period=2022. HS 854140 is not listed in H6, used by reporter 156 for 2022. Search H6 with comtrade_search_commodities for the matching code.',
+    );
+    expect(JSON.stringify(mismatch.content)).toContain(
+      'HS 854140 is not listed in H6, used by reporter 156 for 2022.',
+    );
+
+    // Universal code 090111 IS in H6 -> keeps availability pointer
+    const listed = await run({
+      reporter_code: 156,
+      flow_code: 'X',
+      period: '2022',
+      cmd_code: '090111',
+    });
+    expect((listed.structuredContent as { notice?: string }).notice).toBe(
+      'No partner data found for reporter 156, flow=X, period=2022. Use comtrade_get_data_availability to verify data exists.',
+    );
+
+    // Partner-only reporter 250 -> 0 getDA calls
+    const getdaBefore = calls.getDA;
+    vi.spyOn(ComtradeReferenceService.prototype, 'getReporterStatus').mockReturnValue({
+      referenceStatus: 'partner_only',
+      name: 'Metropolitan France',
+      suggestedReporterCode: 251,
+      suggestionBasis: 'iso3',
+      suggestedReporterName: 'France',
+    });
+    await run({
+      reporter_code: 250,
+      flow_code: 'X',
+      period: '2022',
+      cmd_code: '854140',
+    });
+    expect(calls.getDA).toBe(getdaBefore);
   });
 });

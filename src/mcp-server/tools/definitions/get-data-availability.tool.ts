@@ -4,26 +4,129 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   frequencySchema,
   m49Schema,
   periodSchema,
   periodsMatchFrequency,
+  reporterCodeSchema,
   resolveFrequency,
 } from '@/mcp-server/tools/comtrade-input.js';
-import { partnerOnlyReporterNotice } from '@/mcp-server/tools/reporter-notice.js';
+import {
+  type ReporterWithoutRecords,
+  renderReportersWithoutRecords,
+  reporterCounterpartNotice,
+  reporterWithoutRecordsItemSchema,
+} from '@/mcp-server/tools/reporter-notice.js';
 import { tradeNumberFormat } from '@/mcp-server/tools/trade-values.js';
 import {
+  DEFAULT_META_DEADLINE_MS,
   getComtradeMetaService,
   resolveAvailabilityClassification,
 } from '@/services/comtrade-meta/comtrade-meta-service.js';
+import type {
+  DataAvailabilityRecord,
+  DatasetMetadataRecord,
+  ReportingBasis,
+} from '@/services/comtrade-meta/types.js';
 import { getComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
+
+const SS_FALLBACK_CLASSIFICATIONS = new Set(['SS', 'S1', 'S2', 'S3', 'S4', 'B4', 'B5']);
+
+const ReportingBasisPublicationSchema = z.object({
+  date: z.string().describe('Publication date (YYYY-MM-DD) supplied by UN Comtrade.'),
+  note: z
+    .string()
+    .optional()
+    .describe('Publication or revision note supplied by UN Comtrade, omitted when blank or N/A.'),
+});
+
+const ReportingBasisSchema = z.object({
+  tradeSystem: z
+    .string()
+    .optional()
+    .describe('Trade system (for example General or Special), when supplied.'),
+  importValuation: z
+    .string()
+    .optional()
+    .describe('Import valuation basis (for example CIF or CIF/FOB), when supplied.'),
+  exportValuation: z
+    .string()
+    .optional()
+    .describe('Export valuation basis (for example FOB or CIF/FOB), when supplied.'),
+  importPartnerAttribution: z
+    .string()
+    .optional()
+    .describe(
+      'Import partner attribution rule (for example Origin or Consignment), when supplied.',
+    ),
+  exportPartnerAttribution: z
+    .string()
+    .optional()
+    .describe(
+      'Export partner attribution rule (for example Last Known Destination), when supplied.',
+    ),
+  publications: z
+    .array(ReportingBasisPublicationSchema.describe('A publication or revision entry.'))
+    .optional()
+    .describe('Chronological publication and revision entries supplied by UN Comtrade.'),
+});
+
+function isCallerCancellation(error: unknown, signal: AbortSignal): boolean {
+  return (
+    signal.aborted ||
+    (error instanceof Error && error.name === 'AbortError') ||
+    (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled)
+  );
+}
+
+/**
+ * Match a page row to a metadata entry by exact `datasetCode`, falling back to the sole
+ * `(reporterCode, period)` entry (for converted datasets such as BEC). Returns `{ matched: false }`
+ * when no unique entry matches so callers can attempt an SS fallback where applicable.
+ */
+function matchMetadataEntry(
+  row: DataAvailabilityRecord,
+  byDatasetCode: ReadonlyMap<string, DatasetMetadataRecord[]>,
+  byReporterPeriod: ReadonlyMap<string, DatasetMetadataRecord[]>,
+): { matched: true; reportingBasis?: ReportingBasis | undefined } | { matched: false } {
+  if (row.datasetCode !== undefined) {
+    const codeMatches = byDatasetCode.get(row.datasetCode);
+    if (codeMatches && codeMatches.length > 0) {
+      return codeMatches.length === 1
+        ? { matched: true, reportingBasis: codeMatches[0]?.reportingBasis }
+        : { matched: true };
+    }
+  }
+  const rpMatches = byReporterPeriod.get(`${row.reporterCode}/${row.period}`);
+  if (rpMatches?.length === 1) {
+    return { matched: true, reportingBasis: rpMatches[0]?.reportingBasis };
+  }
+  return { matched: false };
+}
+
+function indexMetadata(entries: readonly DatasetMetadataRecord[]) {
+  const byDatasetCode = new Map<string, DatasetMetadataRecord[]>();
+  const byReporterPeriod = new Map<string, DatasetMetadataRecord[]>();
+  for (const entry of entries) {
+    if (entry.datasetCode !== undefined) {
+      const list = byDatasetCode.get(entry.datasetCode) ?? [];
+      list.push(entry);
+      byDatasetCode.set(entry.datasetCode, list);
+    }
+    const rpKey = `${entry.reporterCode}/${entry.period}`;
+    const rpList = byReporterPeriod.get(rpKey) ?? [];
+    rpList.push(entry);
+    byReporterPeriod.set(rpKey, rpList);
+  }
+  return { byDatasetCode, byReporterPeriod };
+}
 
 export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
   title: 'Check Data Availability',
   description:
-    'Check which reporter/period/classification combinations have published data before querying trade. Returns datasets ordered by reporter code, newest period first within each reporter, with classification, record count and release dates where available. Annual data is typically published 3–12 months after the reference year and some reporters skip years. Omit filters to browse the index, 50 rows by default. Continue with nextOffset using the same filters and limit.',
+    'Check which reporter/period/classification combinations have published data before querying trade. Accepts a single M49 reporter code or an array of codes in one call, returning datasets ordered by reporter code, newest period first within each reporter, with classification, record count and release dates where available. Set include_reporting_basis=true to also fetch each dataset’s reporting basis (trade system, import/export valuation, partner attribution, and publication history) from UN Comtrade metadata. Annual data is typically published 3–12 months after the reference year and some reporters skip years. Omit filters to browse the index, 50 rows by default. Continue with nextOffset using the same filters and limit.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
     {
@@ -57,9 +160,13 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
         .nonnegative()
         .default(0)
         .describe('Number of matching datasets to skip; use nextOffset to continue.'),
-      reporter_code: m49Schema
+      reporter_code: reporterCodeSchema(
+        z.array(m49Schema).min(1).describe('Reporter codes to query together.'),
+      )
         .optional()
-        .describe('M49 reporter code to check. Omit to browse availability across all reporters.'),
+        .describe(
+          'M49 reporter code or nonempty array of codes to check in one call. Omit to browse availability across all reporters; codes from an array with no matching datasets are listed in reportersWithoutRecords.',
+        ),
       period: periodSchema
         .optional()
         .describe(
@@ -89,6 +196,12 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
         .optional()
         .describe(
           'Classification code filter. Omitted or blank selects as-reported HS for goods or EB for services. Specify EB10 or EB02 to check that services series explicitly.',
+        ),
+      include_reporting_basis: z
+        .boolean()
+        .default(false)
+        .describe(
+          'When true, also fetch each served dataset’s reporting basis (trade system, valuation, partner attribution, publication history) from UN Comtrade metadata.',
         ),
     })
     .refine(periodsMatchFrequency, {
@@ -126,6 +239,9 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
               .string()
               .optional()
               .describe('Latest release or revision timestamp supplied by UN Comtrade.'),
+            reportingBasis: ReportingBasisSchema.optional().describe(
+              'Reporting basis metadata (trade system, valuation, partner attribution, publication history) when include_reporting_basis=true and matched.',
+            ),
           })
           .describe('A single data availability record.'),
       )
@@ -143,49 +259,99 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
   }),
 
   enrichment: {
+    reportersWithoutRecords: z
+      .array(reporterWithoutRecordsItemSchema)
+      .optional()
+      .describe(
+        'Codes from a reporter_code array with no matching availability records in the full upstream response, before limit/offset paging.',
+      ),
     notice: z
       .string()
       .optional()
-      .describe('Recovery hint when no records match or the offset is past the end.'),
+      .describe(
+        'Recovery hint when no records match, the offset is past the end, or reporting-basis metadata could not be loaded.',
+      ),
+  },
+
+  enrichmentTrailer: {
+    reportersWithoutRecords: { render: renderReportersWithoutRecords },
   },
 
   async handler(input, ctx) {
     ctx.log.info('comtrade_get_data_availability', {
       reporter: input.reporter_code,
       period: input.period,
+      includeReportingBasis: input.include_reporting_basis,
     });
 
     const svc = getComtradeMetaService();
+    const deadlineAt = Date.now() + DEFAULT_META_DEADLINE_MS;
+    const freqCode = resolveFrequency(input);
     const classificationCode = resolveAvailabilityClassification(
       input.type_code,
       input.classification,
     );
+    const reporters = Array.isArray(input.reporter_code)
+      ? [...new Set(input.reporter_code)]
+      : input.reporter_code;
+
     const records = await svc.getDataAvailability(
       {
-        freqCode: resolveFrequency(input),
+        freqCode,
         typeCode: input.type_code,
         classificationCode,
-        ...(input.reporter_code !== undefined && { reporterCode: input.reporter_code }),
+        ...(reporters !== undefined && { reporterCode: reporters }),
         ...(input.period && { period: input.period }),
       },
       ctx.signal,
+      deadlineAt,
     );
+    ctx.signal.throwIfAborted();
+
+    const periods = input.period ? [input.period] : undefined;
+    if (Array.isArray(reporters)) {
+      const answered = new Set(records.map((record) => record.reporterCode));
+      const reference = getComtradeReferenceService();
+      const reportersWithoutRecords: ReporterWithoutRecords[] = reporters
+        .filter((code) => !answered.has(code))
+        .map((reporterCode) => {
+          const status = reference.getReporterStatus(reporterCode, periods);
+          const includeSuggestion =
+            status.referenceStatus !== 'unknown' &&
+            status.suggestedReporterCode !== undefined &&
+            !(input.type_code === 'S' && status.suggestionBasis === 'published_under');
+          return {
+            reporterCode,
+            referenceStatus: status.referenceStatus,
+            ...(status.referenceStatus !== 'unknown' && { name: status.name }),
+            ...(includeSuggestion && { suggestedReporterCode: status.suggestedReporterCode }),
+          };
+        });
+      if (reportersWithoutRecords.length > 0) ctx.enrich({ reportersWithoutRecords });
+    }
 
     if (records.length === 0) {
-      const partnerOnly =
-        input.reporter_code === undefined
-          ? undefined
-          : partnerOnlyReporterNotice(
-              input.reporter_code,
-              getComtradeReferenceService().getReporterStatus(input.reporter_code),
+      const counterpart =
+        typeof reporters === 'number'
+          ? reporterCounterpartNotice(
+              reporters,
+              getComtradeReferenceService().getReporterStatus(reporters, periods),
               input.type_code,
-            );
+              periods,
+            )
+          : undefined;
+      const reporterLabel =
+        reporters === undefined
+          ? undefined
+          : Array.isArray(reporters)
+            ? `${reporters.length === 1 ? 'reporter' : 'reporters'} ${reporters.join(', ')}`
+            : `reporter ${reporters}`;
       ctx.enrich.notice(
         `No data availability records found for ${[
-          ...(input.reporter_code !== undefined ? [`reporter ${input.reporter_code}`] : []),
+          ...(reporterLabel !== undefined ? [reporterLabel] : []),
           ...(input.period ? [`period ${input.period}`] : []),
           `classification ${classificationCode}`,
-        ].join(', ')}. ${partnerOnly ?? 'Try a different reporter, period, or classification.'}`,
+        ].join(', ')}. ${counterpart ?? 'Try a different reporter, period, or classification.'}`,
       );
       return {
         datasets: [],
@@ -196,11 +362,13 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
       };
     }
 
+    const notices: string[] = [];
     if (input.offset >= records.length) {
-      ctx.enrich.notice(
+      notices.push(
         `This offset is past the end of the matching datasets. The largest offset that returns a row is ${records.length - 1}.`,
       );
     }
+
     const ordered = records.toSorted(
       (a, b) =>
         a.reporterCode - b.reporterCode ||
@@ -211,21 +379,106 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
     );
     const page = ordered.slice(input.offset, input.offset + input.limit);
     const nextOffset = input.offset + page.length;
+
+    const basisByIndex = new Map<number, ReportingBasis>();
+    if (input.include_reporting_basis && page.length > 0) {
+      const pageReporters = [...new Set(page.map((row) => row.reporterCode))];
+      const pagePeriods = [...new Set(page.map((row) => row.period).filter(Boolean))];
+      const primaryMetaClass = input.type_code === 'S' ? 'EB' : 'HS';
+      try {
+        const primaryEntries = await svc.getMetadata(
+          {
+            typeCode: input.type_code,
+            freqCode,
+            classificationCode: primaryMetaClass,
+            reporterCode: pageReporters,
+            period: pagePeriods,
+          },
+          ctx.signal,
+          deadlineAt,
+        );
+        ctx.signal.throwIfAborted();
+        const primaryIndex = indexMetadata(primaryEntries);
+        const unmatched: Array<{ index: number; row: DataAvailabilityRecord }> = [];
+
+        for (const [index, row] of page.entries()) {
+          const match = matchMetadataEntry(
+            row,
+            primaryIndex.byDatasetCode,
+            primaryIndex.byReporterPeriod,
+          );
+          if (match.matched) {
+            if (match.reportingBasis) basisByIndex.set(index, match.reportingBasis);
+          } else {
+            unmatched.push({ index, row });
+          }
+        }
+
+        if (
+          input.type_code === 'C' &&
+          SS_FALLBACK_CLASSIFICATIONS.has(classificationCode) &&
+          unmatched.length > 0
+        ) {
+          const fallbackEntries = await svc.getMetadata(
+            {
+              typeCode: 'C',
+              freqCode,
+              classificationCode: 'SS',
+              reporterCode: [...new Set(unmatched.map(({ row }) => row.reporterCode))],
+              period: [...new Set(unmatched.map(({ row }) => row.period).filter(Boolean))],
+            },
+            ctx.signal,
+            deadlineAt,
+          );
+          ctx.signal.throwIfAborted();
+          const fallbackIndex = indexMetadata(fallbackEntries);
+          for (const { index, row } of unmatched) {
+            const match = matchMetadataEntry(
+              row,
+              fallbackIndex.byDatasetCode,
+              fallbackIndex.byReporterPeriod,
+            );
+            if (match.matched && match.reportingBasis) {
+              basisByIndex.set(index, match.reportingBasis);
+            }
+          }
+        }
+      } catch (error) {
+        if (isCallerCancellation(error, ctx.signal)) {
+          ctx.signal.throwIfAborted();
+          throw error;
+        }
+        ctx.log.warning('Failed to load reporting basis metadata; returning datasets without it', {
+          classification: classificationCode,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        notices.push(
+          'Reporting basis metadata could not be loaded from UN Comtrade; affected datasets are returned without reportingBasis.',
+        );
+      }
+    }
+
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+
     return {
-      datasets: page.map((r) => ({
-        reporterCode: r.reporterCode,
-        reporterDesc: r.reporterDesc,
-        period: r.period,
-        freqCode: r.freqCode,
-        classificationCode: r.classificationCode,
-        ...(r.isOriginalClassification != null && {
-          isOriginalClassification: r.isOriginalClassification,
-        }),
-        typeCode: r.typeCode,
-        ...(r.totalRecords != null && { totalRecords: r.totalRecords }),
-        ...(r.firstReleased && { firstReleased: r.firstReleased }),
-        ...(r.lastReleased && { lastReleased: r.lastReleased }),
-      })),
+      datasets: page.map((r, index) => {
+        const reportingBasis = basisByIndex.get(index);
+        return {
+          reporterCode: r.reporterCode,
+          reporterDesc: r.reporterDesc,
+          period: r.period,
+          freqCode: r.freqCode,
+          classificationCode: r.classificationCode,
+          ...(r.isOriginalClassification != null && {
+            isOriginalClassification: r.isOriginalClassification,
+          }),
+          typeCode: r.typeCode,
+          ...(r.totalRecords != null && { totalRecords: r.totalRecords }),
+          ...(r.firstReleased && { firstReleased: r.firstReleased }),
+          ...(r.lastReleased && { lastReleased: r.lastReleased }),
+          ...(reportingBasis !== undefined && { reportingBasis }),
+        };
+      }),
       totalDatasets: records.length,
       truncated: page.length < records.length,
       offset: input.offset,
@@ -256,6 +509,22 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
         lines.push(`  Records: ${tradeNumberFormat.format(d.totalRecords)}`);
       if (d.firstReleased) lines.push(`  First Released: ${d.firstReleased}`);
       if (d.lastReleased) lines.push(`  Last Released: ${d.lastReleased}`);
+      if (d.reportingBasis) {
+        const rb = d.reportingBasis;
+        if (rb.tradeSystem) lines.push(`  Trade System: ${rb.tradeSystem}`);
+        if (rb.importValuation) lines.push(`  Import Valuation: ${rb.importValuation}`);
+        if (rb.exportValuation) lines.push(`  Export Valuation: ${rb.exportValuation}`);
+        if (rb.importPartnerAttribution)
+          lines.push(`  Import Partner Attribution: ${rb.importPartnerAttribution}`);
+        if (rb.exportPartnerAttribution)
+          lines.push(`  Export Partner Attribution: ${rb.exportPartnerAttribution}`);
+        if (rb.publications?.length) {
+          lines.push('  Publications:');
+          for (const pub of rb.publications) {
+            lines.push(pub.note ? `  - ${pub.date}: ${pub.note}` : `  - ${pub.date}`);
+          }
+        }
+      }
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

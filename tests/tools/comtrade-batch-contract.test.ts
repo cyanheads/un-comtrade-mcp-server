@@ -53,6 +53,8 @@ beforeEach(() => {
   initComtradeDataService(config, storage);
   initComtradeMetaService(config, storage);
   initComtradeReferenceService(config, storage);
+  vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
+  vi.spyOn(ComtradeReferenceService.prototype, 'getCommodityCodes').mockResolvedValue(new Map());
   vi.stubGlobal(
     'fetch',
     vi.fn<typeof fetch>().mockRejectedValue(new Error('Unexpected live fetch')),
@@ -98,7 +100,7 @@ it.each([undefined, 0, 156])(
         aggr_level: 4,
         partner_code,
       }),
-      createMockContext(),
+      createMockContext({ errors: getTopCommoditiesTool.errors }),
     );
     expect(spy).toHaveBeenCalledWith(
       expect.objectContaining({ cmdCode: 'AG4', partnerCode: partner_code ?? 0 }),
@@ -294,6 +296,7 @@ it('records an expanded read once and discloses the distinct unserved suffixes',
       cmdCode: codes.slice(0, 20).join(','),
     }),
     expect.anything(),
+    expect.any(Number),
   );
   expect(result.structuredContent).toMatchObject({
     unservedPeriods: periods.slice(8),
@@ -336,7 +339,10 @@ it.each([
       cmd_code: selectors,
     });
     const text = JSON.stringify(result.content);
-    expect(result.structuredContent?.cmdCodesWithoutRecords).toEqual(missing);
+    expect(
+      (result.structuredContent as { cmdCodesWithoutRecords?: string[] } | undefined)
+        ?.cmdCodesWithoutRecords,
+    ).toEqual(missing);
     expect(text.includes('**Commodity codes without records:** 11')).toBe(missing !== undefined);
     expect(text).not.toContain('comtrade_search_commodities');
   },
@@ -466,7 +472,10 @@ it.each([
       period: ['2022'],
       cmd_code: ['11', '15'],
     });
-    expect(result.structuredContent?.cmdCodesWithoutRecords).toEqual(missing);
+    expect(
+      (result.structuredContent as { cmdCodesWithoutRecords?: string[] } | undefined)
+        ?.cmdCodesWithoutRecords,
+    ).toEqual(missing);
     for (const surface of [result.structuredContent, result.content])
       expect(JSON.stringify(surface)).not.toContain('comtrade_search_commodities');
   },
@@ -510,6 +519,7 @@ it.each([
   expect(spy).toHaveBeenCalledWith(
     expect.objectContaining({ classificationCode: expected }),
     expect.anything(),
+    expect.any(Number),
   );
   expect(result.structuredContent).toMatchObject({
     datasets: [

@@ -12,7 +12,7 @@ import {
 } from '@/services/comtrade-data/comtrade-data-service.js';
 import type { TradePeriodFailure } from '@/services/comtrade-data/types.js';
 import { initComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
-import chapters from '../fixtures/comtrade-world-ag2.json';
+import chapters from '../fixtures/comtrade-world-ag2.json' with { type: 'json' };
 
 const settings = vi.hoisted(() => ({ apiBaseUrl: 'https://example.test', subscriptionKey: '' }));
 vi.mock('@/config/server-config.js', () => ({ getServerConfig: () => settings }));

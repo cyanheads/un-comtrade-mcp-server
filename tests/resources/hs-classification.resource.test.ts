@@ -92,7 +92,7 @@ describe('hsClassificationResource', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     const read = async (level: string) =>
-      hsClassificationResource.output.parse(
+      hsClassificationResource.output!.parse(
         await hsClassificationResource.handler({ level }, createMockContext()),
       );
     expect((await read('2')).codes).toEqual([
@@ -121,7 +121,7 @@ describe('hsClassificationResource', () => {
 
   it('returns HS chapter-level codes at level 2', async () => {
     const ctx = createMockContext();
-    const params = hsClassificationResource.params.parse({ level: '2' });
+    const params = hsClassificationResource.params!.parse({ level: '2' });
     const result = await hsClassificationResource.handler(params, ctx);
     expect(result.level).toBe(2);
     expect(result.codes.every((c) => c.id.length === 2)).toBe(true);
@@ -130,7 +130,7 @@ describe('hsClassificationResource', () => {
 
   it('returns HS heading codes at level 4', async () => {
     const ctx = createMockContext();
-    const params = hsClassificationResource.params.parse({ level: '4' });
+    const params = hsClassificationResource.params!.parse({ level: '4' });
     const result = await hsClassificationResource.handler(params, ctx);
     expect(result.level).toBe(4);
     expect(result.codes).toHaveLength(1);
@@ -140,7 +140,7 @@ describe('hsClassificationResource', () => {
 
   it('returns HS subheading codes at level 6', async () => {
     const ctx = createMockContext();
-    const params = hsClassificationResource.params.parse({ level: '6' });
+    const params = hsClassificationResource.params!.parse({ level: '6' });
     const result = await hsClassificationResource.handler(params, ctx);
     expect(result.level).toBe(6);
     expect(result.codes).toHaveLength(1);
@@ -160,7 +160,7 @@ describe('hsClassificationResource', () => {
 
   it('omits parent field for chapter fixtures with no parent', async () => {
     const ctx = createMockContext();
-    const params = hsClassificationResource.params.parse({ level: '2' });
+    const params = hsClassificationResource.params!.parse({ level: '2' });
     const result = await hsClassificationResource.handler(params, ctx);
     expect(result.codes.every((c) => c.parent === undefined)).toBe(true);
   });
@@ -182,7 +182,7 @@ describe('hsClassificationResource', () => {
       ['6', ['847130']],
     ] as const) {
       const result = await hsClassificationResource.handler(
-        hsClassificationResource.params.parse({ level }),
+        hsClassificationResource.params!.parse({ level }),
         createMockContext(),
       );
       expect(result.codes.map((code) => code.id)).toEqual(ids);
@@ -201,7 +201,7 @@ describe('hsClassificationResource', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     const read = async () =>
-      hsClassificationResource.output.parse(
+      hsClassificationResource.output!.parse(
         await hsClassificationResource.handler({ level: '4' }, createMockContext()),
       );
     const first = await read();
@@ -240,8 +240,10 @@ describe('hsClassificationResource', () => {
     ).rejects.toBe(reason);
   });
 
-  it('list() returns resource descriptors for all three levels', () => {
-    const listing = hsClassificationResource.list!();
+  it('list() returns resource descriptors for all three levels', async () => {
+    const listing = await hsClassificationResource.list!(
+      {} as Parameters<NonNullable<typeof hsClassificationResource.list>>[0],
+    );
     expect(listing.resources).toHaveLength(3);
     const uris = listing.resources.map((r) => r.uri);
     expect(uris).toContain('comtrade://hs-classification/2');

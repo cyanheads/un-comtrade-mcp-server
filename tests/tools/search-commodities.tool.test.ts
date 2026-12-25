@@ -263,11 +263,14 @@ describe('searchCommoditiesTool', () => {
     const input = searchCommoditiesTool.input.parse({ query: '09' });
     const cancelled = searchCommoditiesTool.handler(
       input,
-      createMockContext({ signal: controller.signal }),
+      createMockContext({ signal: controller.signal, errors: searchCommoditiesTool.errors }),
     );
     const rejected = expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
     await started.promise;
-    const survivor = searchCommoditiesTool.handler(input, createMockContext());
+    const survivor = searchCommoditiesTool.handler(
+      input,
+      createMockContext({ errors: searchCommoditiesTool.errors }),
+    );
     controller.abort();
     await rejected;
     complete.resolve();
@@ -284,7 +287,7 @@ describe('searchCommoditiesTool', () => {
   });
 
   it('finds commodities by keyword', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     const input = searchCommoditiesTool.input.parse({ query: 'coffee' });
     const result = await searchCommoditiesTool.handler(input, ctx);
     expect(result.totalMatches).toBeGreaterThanOrEqual(1);
@@ -292,7 +295,7 @@ describe('searchCommoditiesTool', () => {
   });
 
   it('finds by HS code prefix', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     const input = searchCommoditiesTool.input.parse({ query: '847' });
     const result = await searchCommoditiesTool.handler(input, ctx);
     expect(result.totalMatches).toBeGreaterThanOrEqual(1);
@@ -301,14 +304,14 @@ describe('searchCommoditiesTool', () => {
   });
 
   it('filters by aggr_level 2 (chapters only)', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     const input = searchCommoditiesTool.input.parse({ query: 'machinery', aggr_level: 2 });
     const result = await searchCommoditiesTool.handler(input, ctx);
     expect(result.matches.every((m) => m.aggrLevel === 2)).toBe(true);
   });
 
   it('filters by aggr_level 6 (subheadings)', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     const input = searchCommoditiesTool.input.parse({ query: 'portable', aggr_level: 6 });
     const result = await searchCommoditiesTool.handler(input, ctx);
     expect(result.matches.every((m) => m.aggrLevel === 6)).toBe(true);
@@ -318,7 +321,7 @@ describe('searchCommoditiesTool', () => {
   });
 
   it('returns empty result with notice for unknown keyword', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     const input = searchCommoditiesTool.input.parse({ query: 'xyzzy_nonexistent_commodity' });
     const result = await searchCommoditiesTool.handler(input, ctx);
     expect(result.totalMatches).toBe(0);
@@ -328,14 +331,14 @@ describe('searchCommoditiesTool', () => {
   });
 
   it('escapes Markdown in the echoed query of the no-match notice', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     const input = searchCommoditiesTool.input.parse({ query: '**xyzzy**' });
     await searchCommoditiesTool.handler(input, ctx);
     expect(getEnrichment(ctx).notice).toContain('matched "\\*\\*xyzzy\\*\\*"');
   });
 
   it('applies limit and adds truncation notice', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     // Seed produces 2 "machinery/data" entries at level 4 and 6 — limit to 1
     const input = searchCommoditiesTool.input.parse({ query: 'data processing', limit: 1 });
     const result = await searchCommoditiesTool.handler(input, ctx);
@@ -348,7 +351,7 @@ describe('searchCommoditiesTool', () => {
   });
 
   it('includes recommendedQueryCode in output', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     const input = searchCommoditiesTool.input.parse({ query: '8471' });
     const result = await searchCommoditiesTool.handler(input, ctx);
     for (const m of result.matches) {
@@ -388,7 +391,7 @@ describe('searchCommoditiesTool', () => {
       offset: 0,
     });
     expect(JSON.stringify(unfiltered.content)).toContain('aggrLevel: 0 (Total) | Parent: #');
-    for (const aggr_level of [2, 4, 6]) {
+    for (const aggr_level of [2, 4, 6] as const) {
       const filtered = await runToolContract(searchCommoditiesTool, { query: 'total', aggr_level });
       expect(filtered.structuredContent).toMatchObject({ matches: [], totalMatches: 0 });
       expect(JSON.stringify(filtered.content)).not.toContain('TOTAL');
@@ -397,7 +400,7 @@ describe('searchCommoditiesTool', () => {
 
   it('characterizes the default 50-match first page in catalog order', async () => {
     const codes = seedHeadings(51);
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: searchCommoditiesTool.errors });
     const result = await searchCommoditiesTool.handler(
       searchCommoditiesTool.input.parse({ query: 'widget' }),
       ctx,
@@ -540,7 +543,7 @@ describe('searchCommoditiesTool', () => {
     expect(search).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['   ', '\t\n', ' ', '', '-', '.', ' - '])(
+  it.each(['   ', '\t\n', ' ', '', '-', '.', ' - ', '&', '’', '—', '“”', '/'])(
     'rejects query %j, which holds no letter or digit, without searching',
     async (query) => {
       const search = vi.spyOn(ComtradeReferenceService.prototype, 'searchCommodityCodes');
@@ -613,6 +616,188 @@ describe('searchCommoditiesTool', () => {
     const result = await runToolContract(searchCommoditiesTool, { query: '8471.30' });
     expect(page(result).matches.map((m) => m.id)).toEqual(['847130']);
     expect(contentText(result)).toContain('**847130** — Portable automatic data processing');
+  });
+
+  it.each([
+    ['HS 090111', ['090111']],
+    ['HS0901', ['0901', '090111']],
+    ['HS 0901.11', ['090111']],
+    ['HS-0901', ['0901', '090111']],
+    ['HS‑0901', ['0901', '090111']],
+    ['HS: 0901', ['0901', '090111']],
+    ['HS:0901', ['0901', '090111']],
+    ['women’s', ['620411']],
+    ['T‑shirts', ['610910']],
+    ['maté', ['09']],
+    ['iron & steel', ['720110']],
+    ['iron&steel', ['720110']],
+    ['carbonate, lithium', ['283691']],
+    ['lithium,', ['282520', '283691']],
+    ['“lithium”', ['282520', '283691']],
+    ['“T‑shirts,”', ['610910']],
+    ['poultry cuts and offal', ['020739']],
+    ['women’s/girls’', ['620411']],
+  ] as const)(
+    'matches folded punctuation, accents, terms, and HS prefixes for %s on both surfaces',
+    async (query, expectedIds) => {
+      const svc = initComtradeReferenceService(mockConfig, mockStorage);
+      // @ts-expect-error — seeding private map
+      svc.hsByCode = new Map(
+        [
+          { id: '020739', text: '020739 - Poultry cuts & offal, fresh or chilled', aggrLevel: 6 },
+          { id: '09', text: '09 - Coffee, tea, mate and spices', aggrLevel: 2 },
+          { id: '0901', text: '0901 - Coffee, whether or not roasted', aggrLevel: 4 },
+          { id: '090111', text: '090111 - Coffee; not roasted or decaffeinated', aggrLevel: 6 },
+          { id: '282520', text: '282520 - Lithium oxide and hydroxide', aggrLevel: 6 },
+          { id: '283691', text: '283691 - Carbonates; lithium carbonate', aggrLevel: 6 },
+          { id: '610910', text: '610910 - T-shirts, singlets and other vests', aggrLevel: 6 },
+          { id: '620411', text: "620411 - Suits; women's or girls', of wool", aggrLevel: 6 },
+          { id: '720110', text: '720110 - Articles of iron and steel', aggrLevel: 6 },
+        ].map((row) => [
+          row.id,
+          { ...row, isLeaf: row.aggrLevel === 6, recommendedQueryCode: row.id },
+        ]),
+      );
+      const result = await runToolContract(searchCommoditiesTool, { query });
+      expect(page(result).matches.map((m) => m.id)).toEqual(expectedIds);
+      for (const id of expectedIds) {
+        expect(contentText(result)).toContain(`**${id}** —`);
+      }
+      if (query === 'poultry cuts and offal') {
+        expect(page(result).matches[0]?.description).toBe(
+          '020739 - Poultry cuts & offal, fresh or chilled',
+        );
+      }
+    },
+  );
+
+  it('pages through folded matches and reports offset past the end on both surfaces', async () => {
+    const svc = initComtradeReferenceService(mockConfig, mockStorage);
+    // @ts-expect-error — seeding private map
+    svc.hsByCode = new Map(
+      [
+        { id: '282520', text: '282520 - Lithium oxide and hydroxide', aggrLevel: 6 },
+        { id: '283691', text: '283691 - Carbonates; lithium carbonate', aggrLevel: 6 },
+      ].map((row) => [row.id, { ...row, isLeaf: true, recommendedQueryCode: row.id }]),
+    );
+    const first = await runToolContract(searchCommoditiesTool, { query: '“lithium”', limit: 1 });
+    expect(page(first)).toMatchObject({
+      matches: [{ id: '282520' }],
+      totalMatches: 2,
+      shown: 1,
+      truncated: true,
+      nextOffset: 1,
+    });
+    expect(contentText(first)).toContain('**282520** —');
+    const pastEnd = await runToolContract(searchCommoditiesTool, {
+      query: '“lithium”',
+      offset: 2,
+    });
+    expect(page(pastEnd)).toMatchObject({
+      matches: [],
+      totalMatches: 2,
+      shown: 0,
+      truncated: true,
+      offset: 2,
+    });
+    expect(contentText(pastEnd)).toContain('Offset 2 is past the end');
+  });
+
+  it('scopes leading HS prefix stripping strictly to HS/H0-H6, trims edge punctuation on codes, and avoids single-letter & initialism explosions', async () => {
+    const svc = initComtradeReferenceService(mockConfig, mockStorage);
+    // @ts-expect-error — seeding private map
+    svc.hsByCode = new Map(
+      [
+        { id: '0101', text: '0101 - Horses, asses, mules and hinnies; live', aggrLevel: 4 },
+        { id: '0901', text: '0901 - Coffee, whether or not roasted', aggrLevel: 4 },
+        { id: '090111', text: '090111 - Coffee; not roasted or decaffeinated', aggrLevel: 6 },
+        {
+          id: '370251',
+          text: '370251 - Of a width not exceeding 16 mm and length 14 m',
+          aggrLevel: 6,
+        },
+        { id: '720110', text: '720110 - Articles of iron and steel', aggrLevel: 6 },
+      ].map((row) => [
+        row.id,
+        { ...row, isLeaf: row.aggrLevel === 6, recommendedQueryCode: row.id },
+      ]),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockImplementation(async (request) => {
+        const file = String(request).split('/').at(-1);
+        if (file === 'B4.json') {
+          return Response.json([
+            { id: '41', text: '41 - Capital goods (except transport equipment)', aggrLevel: 2 },
+          ]);
+        }
+        if (file === 'S4.json') {
+          return Response.json([
+            { id: '071', text: '071 - Coffee and coffee substitutes', aggrLevel: 3 },
+            { id: '0711', text: '0711 - Coffee, not roasted', aggrLevel: 4 },
+          ]);
+        }
+        if (file === 'H6.json') {
+          return Response.json([
+            { id: '090111', text: '090111 - Coffee; not roasted or decaffeinated', aggrLevel: 6 },
+          ]);
+        }
+        return Response.json([{ id: '090111', text: 'Coffee' }]);
+      }),
+    );
+
+    // Non-HS classifications must NOT strip leading HS prefix
+    expect(
+      page(await runToolContract(searchCommoditiesTool, { query: 'HS 41', classification: 'B4' }))
+        .matches,
+    ).toEqual([]);
+    expect(
+      page(await runToolContract(searchCommoditiesTool, { query: 'HS 071', classification: 'S4' }))
+        .matches,
+    ).toEqual([]);
+    // Explicit HS editions still strip leading HS prefix
+    expect(
+      page(
+        await runToolContract(searchCommoditiesTool, { query: 'HS 090111', classification: 'H6' }),
+      ).matches.map((m) => m.id),
+    ).toEqual(['090111']);
+    // SITC still strips dot separators and edge punctuation
+    expect(
+      page(
+        await runToolContract(searchCommoditiesTool, { query: '071.1,', classification: 'S4' }),
+      ).matches.map((m) => m.id),
+    ).toEqual(['0711']);
+
+    // Edge-punctuated HS codes resolve exact code first
+    expect(
+      page(await runToolContract(searchCommoditiesTool, { query: '090111,' })).matches.map(
+        (m) => m.id,
+      ),
+    ).toEqual(['090111']);
+    expect(
+      page(await runToolContract(searchCommoditiesTool, { query: '(0901)' })).matches.map(
+        (m) => m.id,
+      ),
+    ).toEqual(['0901', '090111']);
+    expect(
+      page(await runToolContract(searchCommoditiesTool, { query: '“0901.11”' })).matches.map(
+        (m) => m.id,
+      ),
+    ).toEqual(['090111']);
+
+    // Single-letter & initialisms do not explode into unrelated rows
+    for (const initialism of ['R&D', 'R & D', 'M&A', 'B&B', 'S&P', 'A & B']) {
+      expect(
+        page(await runToolContract(searchCommoditiesTool, { query: initialism })).matches,
+        initialism,
+      ).toEqual([]);
+    }
+    // Multi-word & phrases still fold to "and"
+    expect(
+      page(await runToolContract(searchCommoditiesTool, { query: 'iron & steel' })).matches.map(
+        (m) => m.id,
+      ),
+    ).toEqual(['720110']);
   });
 
   it('pages by nextOffset through the ranked order without overlap or gap', async () => {

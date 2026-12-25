@@ -8,6 +8,8 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   cmdCodesWithoutRecordsSchema,
   commodityCoverage,
+  missingSelectors,
+  missingSelectorsByPeriod,
   renderCmdCodesWithoutRecords,
   selectorLevel,
 } from '@/mcp-server/tools/commodity-coverage.js';
@@ -23,8 +25,12 @@ import {
   tradeClassificationSchema,
 } from '@/mcp-server/tools/comtrade-input.js';
 import {
+  diagnoseHsEditionMismatches,
+  type MissingHsSlice,
+} from '@/mcp-server/tools/hs-edition-notice.js';
+import {
   partnerCounterpartNotice,
-  partnerOnlyReporterNotice,
+  reporterCounterpartNotice,
 } from '@/mcp-server/tools/reporter-notice.js';
 import {
   observeExpandedTradeBatch,
@@ -162,6 +168,12 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
               .string()
               .optional()
               .describe('Data note for absent flows or unknown values affecting the period.'),
+            cmdCodesWithoutRecords: z
+              .array(z.string())
+              .optional()
+              .describe(
+                'Served commodity selectors with no row in either flow for this period (excluding codes absent from every completed period, which appear in top-level cmdCodesWithoutRecords). Omitted when truncated, when cmd_code was omitted, or when the period has neither flow.',
+              ),
           })
           .describe('Trade balance values for a single reporting period.'),
       )
@@ -461,54 +473,165 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         );
       const lead = `No trade data found for reporter ${input.reporter_code}${input.partner_code === 0 ? '' : ` and partner ${input.partner_code}`}, periods [${servedPeriods.join(', ')}]`;
       const reference = getComtradeReferenceService();
-      const status = reference.getReporterStatus(input.reporter_code);
-      const partnerStatus = reference.getReporterStatus(input.partner_code);
-      const partnerHint = partnerCounterpartNotice(input.partner_code, partnerStatus);
+      const status = reference.getReporterStatus(input.reporter_code, servedPeriods);
+      const partnerStatus = reference.getReporterStatus(
+        input.partner_code,
+        servedPeriods,
+        'partner',
+      );
+      const reporterHint = reporterCounterpartNotice(
+        input.reporter_code,
+        status,
+        'C',
+        servedPeriods,
+      );
+      const partnerHint = partnerCounterpartNotice(
+        input.partner_code,
+        partnerStatus,
+        'C',
+        servedPeriods,
+      );
+      const suggestedReporterCode =
+        status.referenceStatus === 'unknown' ? undefined : status.suggestedReporterCode;
       const suggestedPartnerCode =
-        partnerStatus.referenceStatus === 'partner_only'
-          ? partnerStatus.suggestedReporterCode
-          : undefined;
+        partnerStatus.referenceStatus === 'unknown'
+          ? undefined
+          : partnerStatus.suggestedReporterCode;
       if (status.referenceStatus === 'partner_only') {
-        const suggested = status.suggestedReporterCode;
         const partnerRetry =
           suggestedPartnerCode === undefined ? '' : ` and partner_code ${suggestedPartnerCode}`;
         throw ctx.fail(
           'partner_only_reporter',
-          [`${lead}.`, partnerOnlyReporterNotice(input.reporter_code, status), partnerHint]
-            .filter(Boolean)
-            .join(' '),
+          [`${lead}.`, reporterHint, partnerHint].filter(Boolean).join(' '),
           {
-            ...(suggested !== undefined && {
-              suggestedReporterCode: suggested,
-              recovery: { hint: `Retry with reporter_code ${suggested}${partnerRetry}.` },
+            ...(suggestedReporterCode !== undefined && {
+              suggestedReporterCode,
+              recovery: {
+                hint: `Retry with reporter_code ${suggestedReporterCode}${partnerRetry}.`,
+              },
             }),
             ...(suggestedPartnerCode !== undefined && { suggestedPartnerCode }),
           },
         );
       }
+      const editionDiagnosis =
+        !truncated && input.classification === 'HS' && codes.length > 0
+          ? await diagnoseHsEditionMismatches({
+              classification: input.classification,
+              deadlineAt,
+              freqCode: commonParams.freqCode,
+              missingSlices: servedPeriods.map((period) => ({
+                reporterCode: input.reporter_code,
+                period,
+                cmdCodes: codes,
+              })),
+              records: [],
+              signal: ctx.signal,
+            })
+          : undefined;
       const sentences = [
         truncated
           ? 'A preview response reached 500 records; coverage may be incomplete. Narrow the commodity query.'
           : undefined,
+        reporterHint,
         partnerHint,
+        ...(editionDiagnosis?.sentences ?? []),
       ].filter((sentence) => sentence !== undefined);
+      const retryParts = [
+        ...(suggestedReporterCode !== undefined ? [`reporter_code ${suggestedReporterCode}`] : []),
+        ...(suggestedPartnerCode !== undefined ? [`partner_code ${suggestedPartnerCode}`] : []),
+      ];
+      const editionList = editionDiagnosis?.editions ?? [];
+      const editionRecovery =
+        editionList.length > 0
+          ? `search ${editionList.join(', ')} with comtrade_search_commodities for the matching ${editionList.length === 1 && codes.length === 1 ? 'code' : 'codes'}`
+          : undefined;
+      const recoveryData =
+        retryParts.length > 0
+          ? {
+              ...(suggestedReporterCode !== undefined && { suggestedReporterCode }),
+              ...(suggestedPartnerCode !== undefined && { suggestedPartnerCode }),
+              recovery: {
+                hint: editionRecovery
+                  ? `Retry with ${retryParts.join(' and ')} and ${editionRecovery}.`
+                  : `Retry with ${retryParts.join(' and ')}.`,
+              },
+            }
+          : editionDiagnosis?.allExplained && editionRecovery
+            ? {
+                recovery: {
+                  hint: `Search ${editionList.join(', ')} with comtrade_search_commodities for the matching ${editionList.length === 1 && codes.length === 1 ? 'code' : 'codes'}, then retry.`,
+                },
+              }
+            : ctx.recoveryFor('no_data');
       throw ctx.fail('no_data', sentences.length > 0 ? `${lead}. ${sentences.join(' ')}` : lead, {
-        ...(suggestedPartnerCode === undefined
-          ? ctx.recoveryFor('no_data')
-          : {
-              suggestedPartnerCode,
-              recovery: { hint: `Retry with partner_code ${suggestedPartnerCode}.` },
-            }),
+        ...recoveryData,
         ...(truncated && { truncated }),
       });
     }
 
     const notices = failures.length > 0 ? [describePeriodFailures(failures)] : [];
-    if (emptyPeriods.length > 0)
+    const completedPeriods = servedPeriods.filter((period) => !failed.has(period));
+    let missingByPeriod: Map<string, string[]> | undefined;
+    let editionDiagnosis: Awaited<ReturnType<typeof diagnoseHsEditionMismatches>> | undefined;
+    let coverageEditionNotice: string | undefined;
+    let coverageMissing: string[] = [];
+
+    if (!truncated) {
+      const coverage = commodityCoverage(
+        codes,
+        [exportResult.records, importResult.records],
+        failed,
+      );
+      coverageMissing = coverage.missing;
+      coverageEditionNotice = coverage.editionNotice;
+      if (coverageMissing.length > 0) ctx.enrich({ cmdCodesWithoutRecords: coverageMissing });
+      if (codes.length > 0) {
+        missingByPeriod = missingSelectorsByPeriod(
+          codes,
+          [exportResult.records, importResult.records],
+          completedPeriods,
+          new Set(coverageMissing),
+        );
+        if (input.classification === 'HS') {
+          const allRecords = [...exportResult.records, ...importResult.records];
+          const combinedByPeriod = Map.groupBy(
+            allRecords.filter((row) => !failed.has(row.period)),
+            (row) => row.period,
+          );
+          const missingSlices: MissingHsSlice[] = [];
+          for (const period of completedPeriods) {
+            const sliceMissing = missingSelectors(codes, combinedByPeriod.get(period) ?? []);
+            if (sliceMissing.length > 0) {
+              missingSlices.push({
+                reporterCode: input.reporter_code,
+                period,
+                cmdCodes: sliceMissing,
+              });
+            }
+          }
+          if (missingSlices.length > 0) {
+            editionDiagnosis = await diagnoseHsEditionMismatches({
+              classification: input.classification,
+              deadlineAt,
+              freqCode: commonParams.freqCode,
+              missingSlices,
+              records: allRecords,
+              signal: ctx.signal,
+            });
+          }
+        }
+      }
+    }
+
+    const unexplainedEmptyPeriods = emptyPeriods.filter(
+      (period) => !editionDiagnosis?.explainedPeriods.has(period),
+    );
+    if (unexplainedEmptyPeriods.length > 0)
       notices.push(
-        emptyPeriods.length === 1
-          ? `Period ${emptyPeriods[0]} returned no export or import data; use comtrade_get_data_availability to check whether it is published.`
-          : `Periods ${emptyPeriods.join(', ')} returned no export or import data; use comtrade_get_data_availability to check whether they are published.`,
+        unexplainedEmptyPeriods.length === 1
+          ? `Period ${unexplainedEmptyPeriods[0]} returned no export or import data; use comtrade_get_data_availability to check whether it is published.`
+          : `Periods ${unexplainedEmptyPeriods.join(', ')} returned no export or import data; use comtrade_get_data_availability to check whether they are published.`,
       );
     if (truncated) {
       const cappedFlows = exportResult.truncated
@@ -520,19 +643,25 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         `A preview response reached 500 records. Returned ${cappedFlows} sums may be partial. Balance and coverage ratio are unavailable. Narrow the commodity query.`,
       );
     }
-    if (!truncated) {
-      const { missing, editionNotice } = commodityCoverage(
-        codes,
-        [exportResult.records, importResult.records],
-        failed,
-      );
-      if (missing.length > 0) ctx.enrich({ cmdCodesWithoutRecords: missing });
-      if (editionNotice) notices.push(editionNotice);
+    if (
+      coverageEditionNotice &&
+      !(
+        coverageMissing.length > 0 &&
+        coverageMissing.every((code) => editionDiagnosis?.explainedCodes.has(code))
+      )
+    ) {
+      notices.push(coverageEditionNotice);
+    }
+    if (editionDiagnosis?.sentences.length) {
+      notices.push(...editionDiagnosis.sentences);
     }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
-      periods,
+      periods: periods.map((entry) => {
+        const periodMissing = missingByPeriod?.get(entry.period);
+        return periodMissing?.length ? { ...entry, cmdCodesWithoutRecords: periodMissing } : entry;
+      }),
       reporterCode: input.reporter_code,
       reporterDesc,
       partnerCode: input.partner_code,
@@ -542,7 +671,7 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         String(input.partner_code),
       ...(codes.length > 0 && { cmdCodes: codes }),
       ...(bec && { classification: bec }),
-      mirrorCaveat: `Balance ${bec ? 'uses this reporter’s trade values in the selected BEC revision. Check isOriginalClassification on the underlying trade flow rows for the basis when supplied' : 'reflects values as reported by this country'}. Mirror asymmetry is common — the partner country may report different values for the same flow due to CIF/FOB valuation, timing, re-exports, and country definition differences.`,
+      mirrorCaveat: `Balance ${bec ? 'uses this reporter’s trade values in the selected BEC revision. Check isOriginalClassification on the underlying trade flow rows for the basis when supplied' : 'reflects values as reported by this country'}. Mirror asymmetry is common — the partner country may report different values for the same flow due to CIF/FOB valuation, timing, re-exports, and country definition differences. Use comtrade_get_data_availability with include_reporting_basis=true to check a dataset’s valuation basis, partner attribution rule, and trade system.`,
     };
   },
 
@@ -567,6 +696,9 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
       }
       if (p.coverageRatio != null) {
         lines.push(`**Coverage Ratio:** ${p.coverageRatio}`);
+      }
+      if (p.cmdCodesWithoutRecords?.length) {
+        lines.push(`**Commodity codes without records:** ${p.cmdCodesWithoutRecords.join(', ')}`);
       }
       if (p.note) lines.push(`> Note: ${p.note}`);
     }

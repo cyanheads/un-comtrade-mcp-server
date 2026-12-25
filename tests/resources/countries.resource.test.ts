@@ -60,10 +60,10 @@ describe('countriesResource', () => {
     seedReferenceService();
   });
 
-  it('returns all countries sorted by name', () => {
+  it('returns all countries sorted by name', async () => {
     const ctx = createMockContext();
-    const params = countriesResource.params.parse({});
-    const result = countriesResource.handler(params, ctx);
+    const params = countriesResource.params!.parse({});
+    const result = await countriesResource.handler(params, ctx);
     expect(result.totalCount).toBe(3);
     expect(result.countries).toHaveLength(3);
     // Sorted by name: Germany, United States, World
@@ -71,10 +71,10 @@ describe('countriesResource', () => {
     expect(names).toEqual([...names].sort());
   });
 
-  it('includes required fields for each country', () => {
+  it('includes required fields for each country', async () => {
     const ctx = createMockContext();
-    const params = countriesResource.params.parse({});
-    const result = countriesResource.handler(params, ctx);
+    const params = countriesResource.params!.parse({});
+    const result = await countriesResource.handler(params, ctx);
     for (const c of result.countries) {
       expect(c).toHaveProperty('id');
       expect(c).toHaveProperty('name');
@@ -83,10 +83,10 @@ describe('countriesResource', () => {
     }
   });
 
-  it('includes ISO codes when available, omits when absent', () => {
+  it('includes ISO codes when available, omits when absent', async () => {
     const ctx = createMockContext();
-    const params = countriesResource.params.parse({});
-    const result = countriesResource.handler(params, ctx);
+    const params = countriesResource.params!.parse({});
+    const result = await countriesResource.handler(params, ctx);
     const usa = result.countries.find((c) => c.id === 840);
     expect(usa?.iso3).toBe('USA');
     expect(usa?.iso2).toBe('US');
@@ -96,10 +96,10 @@ describe('countriesResource', () => {
     expect(world?.iso2).toBeUndefined();
   });
 
-  it('correctly marks validAsReporter and isGroup', () => {
+  it('correctly marks validAsReporter and isGroup', async () => {
     const ctx = createMockContext();
-    const params = countriesResource.params.parse({});
-    const result = countriesResource.handler(params, ctx);
+    const params = countriesResource.params!.parse({});
+    const result = await countriesResource.handler(params, ctx);
 
     const usa = result.countries.find((c) => c.id === 840);
     expect(usa?.validAsReporter).toBe(true);
@@ -110,7 +110,7 @@ describe('countriesResource', () => {
     expect(world?.isGroup).toBe(true);
   });
 
-  it('carries validity dates as upstream lists them, without inventing an expiry', () => {
+  it('carries validity dates as upstream lists them, without inventing an expiry', async () => {
     const svc = seedReferenceService();
     // @ts-expect-error — seeding private map
     svc.countriesByCode = new Map([
@@ -142,7 +142,7 @@ describe('countriesResource', () => {
       [0, { id: 0, name: 'World', validAsReporter: false, isGroup: true }],
     ]);
     const result = countriesResource.output!.parse(
-      countriesResource.handler(countriesResource.params.parse({}), createMockContext()),
+      await countriesResource.handler(countriesResource.params!.parse({}), createMockContext()),
     );
     expect(result.countries).toEqual([
       {
@@ -168,8 +168,10 @@ describe('countriesResource', () => {
     ]);
   });
 
-  it('list() returns the static resource descriptor', () => {
-    const listing = countriesResource.list!();
+  it('list() returns the static resource descriptor', async () => {
+    const listing = await countriesResource.list!(
+      {} as Parameters<NonNullable<typeof countriesResource.list>>[0],
+    );
     expect(listing.resources).toHaveLength(1);
     expect(listing.resources[0]?.uri).toBe('comtrade://countries');
     expect(listing.resources[0]).toHaveProperty('name');

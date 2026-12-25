@@ -16,13 +16,19 @@ import {
   SINGLE_GOODS_CODE_SHAPE_MESSAGE,
   singleGoodsCodeMatchesClassification,
 } from '@/mcp-server/tools/comtrade-input.js';
+import { findReportersInOtherEditions } from '@/mcp-server/tools/hs-edition-notice.js';
+import { partnerCounterpartNotice } from '@/mcp-server/tools/reporter-notice.js';
 import { sumUsd, tradeNumberFormat } from '@/mcp-server/tools/trade-values.js';
-import { getComtradeDataService } from '@/services/comtrade-data/comtrade-data-service.js';
+import {
+  getComtradeDataService,
+  TRADE_DATA_DEADLINE_MS,
+} from '@/services/comtrade-data/comtrade-data-service.js';
 import { getComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import { COMMODITY_CLASSIFICATIONS, HS_EDITIONS } from '@/services/comtrade-reference/types.js';
 import { singlePeriodFailure } from './commodity-ranking.js';
 
 interface ReporterValue {
+  classificationCode?: string;
   primaryValueUsd?: number;
   referenceCaveat?: string;
   reporterCode: number;
@@ -141,6 +147,10 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
               .describe(
                 'Percentage of totalValueUsd, when ranks are established and the total is nonzero.',
               ),
+            classificationCode: z
+              .string()
+              .optional()
+              .describe('Classification edition supplied by UN Comtrade for this reporting area.'),
             referenceCaveat: z
               .string()
               .optional()
@@ -172,7 +182,30 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
       ),
     coverageNotice: z
       .string()
-      .describe('Scope of the retrieved data and any conditions that prevent ranking.'),
+      .describe(
+        'Scope of the retrieved data, partner counterpart guidance on empty results, HS edition gaps, and any conditions that prevent ranking.',
+      ),
+    reportersInOtherEditions: z
+      .array(
+        z
+          .object({
+            classificationCode: z
+              .string()
+              .describe('HS edition published for this period that omits the requested cmdCode.'),
+            reporterCodes: z
+              .array(z.number())
+              .describe(
+                'Eligible M49 reporting area codes published in this HS edition for the period, sorted ascending.',
+              ),
+          })
+          .describe(
+            'Eligible reporting areas published in an HS edition that does not list cmdCode.',
+          ),
+      )
+      .optional()
+      .describe(
+        'Eligible reporting areas with published datasets for this period in HS editions that omit cmdCode. Omitted when empty or not applicable.',
+      ),
   }),
   enrichment: {
     referenceNotice: z
@@ -183,17 +216,20 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
 
   async handler(input, ctx) {
     const cmdCode = input.cmd_code || 'TOTAL';
+    const freqCode = periodFrequency(input.period);
+    const deadlineAt = Date.now() + TRADE_DATA_DEADLINE_MS;
     const result = await getComtradeDataService()
       .fetchTradeData(
         {
           cmdCode,
           classificationCode: input.classification,
           flowCode: input.flow_code,
-          freqCode: periodFrequency(input.period),
+          freqCode,
           partnerCode: input.partner_code,
           period: input.period,
         },
         ctx.signal,
+        deadlineAt,
       )
       .catch((error: unknown) => {
         throw singlePeriodFailure(error);
@@ -233,12 +269,19 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
       const previous = byReporter.get(code);
       if (previous) {
         if (previous.primaryValueUsd !== row.primaryValue) delete previous.primaryValueUsd;
+        if (previous.classificationCode !== row.classificationCode) {
+          delete previous.classificationCode;
+          unresolvedClassification = true;
+        }
         continue;
       }
       byReporter.set(code, {
         reporterCode: code,
         reporterDesc: area?.name ?? row.reporterDesc,
         ...(row.primaryValue !== undefined && { primaryValueUsd: row.primaryValue }),
+        ...(row.classificationCode !== undefined && {
+          classificationCode: row.classificationCode,
+        }),
         ...(!area?.validAsReporter && {
           referenceCaveat: area
             ? 'This code is listed as a partner only in UN Comtrade reference data.'
@@ -261,13 +304,54 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
     const ambiguousIdentity = sorted.some((row) => row.referenceCaveat !== undefined);
     const truncated = result.truncated || Boolean(result.failedPeriods?.length);
 
+    const otherEditionsCheck = await findReportersInOtherEditions({
+      classification: input.classification,
+      cmdCode,
+      deadlineAt,
+      freqCode,
+      period: input.period,
+      returnedReporterCodes: new Set(byReporter.keys()),
+      signal: ctx.signal,
+    });
+    const reportersInOtherEditions =
+      otherEditionsCheck.status === 'checked' &&
+      otherEditionsCheck.reportersInOtherEditions.length > 0
+        ? otherEditionsCheck.reportersInOtherEditions
+        : undefined;
+    const omittedCount =
+      reportersInOtherEditions?.reduce((sum, group) => sum + group.reporterCodes.length, 0) ?? 0;
+
+    const partnerHint =
+      totalReporters === 0 && !truncated
+        ? partnerCounterpartNotice(
+            input.partner_code,
+            reference.getReporterStatus(input.partner_code, [input.period], 'partner'),
+            'C',
+            [input.period],
+          )
+        : undefined;
     const coverage = [
+      ...(partnerHint ? [partnerHint] : []),
       'Coverage is limited to retrieved reporting areas for this commodity, partner, flow and period. Mirror trade is a separate view.',
     ];
-    if (totalReporters === 0)
+    if (totalReporters === 0 && !truncated) {
+      if (omittedCount > 0 && otherEditionsCheck.status === 'checked') {
+        coverage.push('No matching reporting areas were returned.');
+      } else {
+        coverage.push(
+          'No matching reporting areas were returned. Use comtrade_get_data_availability to check the period and classification.',
+        );
+      }
+    }
+    if (omittedCount > 0 && otherEditionsCheck.status === 'checked') {
       coverage.push(
-        'No matching reporting areas were returned. Use comtrade_get_data_availability to check the period and classification.',
+        `HS ${cmdCode} is listed only in ${otherEditionsCheck.listingEditions.join(', ')}; ${omittedCount} eligible ${omittedCount === 1 ? 'reporting area' : 'reporting areas'} reported ${input.period} in other HS editions (see reportersInOtherEditions) and cannot appear in this ranking.`,
       );
+    } else if (otherEditionsCheck.status === 'incomplete') {
+      coverage.push(
+        'HS edition coverage check did not complete; reporting areas on other HS editions may be omitted.',
+      );
+    }
     if (truncated) coverage.push(result.truncationHint ?? 'The upstream retrieval was incomplete.');
     if (unresolvedValues)
       coverage.push('Some reporting areas have missing or conflicting trade values.');
@@ -302,6 +386,7 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
       ...(totalValueUsd !== undefined && { totalValueUsd }),
       truncated,
       coverageNotice: coverage.join(' '),
+      ...(reportersInOtherEditions && { reportersInOtherEditions }),
     };
   },
 
@@ -322,7 +407,17 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
         lines.push(`- Value: ${tradeNumberFormat.format(row.primaryValueUsd)} USD`);
       if (row.rank !== undefined) lines.push(`- Rank: ${row.rank}`);
       if (row.sharePercent !== undefined) lines.push(`- Share: ${row.sharePercent}%`);
+      if (row.classificationCode !== undefined)
+        lines.push(`- Classification: ${row.classificationCode}`);
       if (row.referenceCaveat) lines.push(`- ${row.referenceCaveat}`);
+    }
+    if (result.reportersInOtherEditions?.length) {
+      lines.push('\n**Reporting areas on other HS editions:**');
+      for (const group of result.reportersInOtherEditions) {
+        lines.push(
+          `- ${group.classificationCode} (${group.reporterCodes.length}): ${group.reporterCodes.join(', ')}`,
+        );
+      }
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

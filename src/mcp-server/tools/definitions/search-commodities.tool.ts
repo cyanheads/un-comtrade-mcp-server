@@ -17,7 +17,7 @@ const QUERY_MESSAGE =
 export const searchCommoditiesTool = tool('comtrade_search_commodities', {
   title: 'Search Commodity Codes',
   description:
-    'Find HS, SITC or BEC commodity codes by keyword, description, or code prefix. A code written with dots, spaces, or hyphens ("0901.11") matches 090111. Exact codes, code prefixes and contiguous description matches rank first, followed by descriptions containing every query term in any order. Default HS searches include historical codes and report which edition catalogs list each code. Use a trade row’s classificationCode or comtrade_get_data_availability to identify the edition, then search that edition for its descriptions. Keyless goods queries use HS for as-reported data. Continue with nextOffset using the same query, classification, and aggr_level.',
+    'Find HS, SITC or BEC commodity codes by keyword, description, or code prefix. A code written with dots, spaces, or hyphens ("0901.11") matches 090111; HS classifications (HS, H0–H6) also ignore a leading HS prefix ("HS 090111"). Text matching ignores case, accents, curly quotes, Unicode dashes, and &/and differences, and trims edge punctuation on terms and codes. Exact codes, code prefixes and contiguous description matches rank first, followed by descriptions containing every query term in any order. Default HS searches include historical codes and report which edition catalogs list each code. Use a trade row’s classificationCode or comtrade_get_data_availability to identify the edition, then search that edition for its descriptions. Keyless goods queries use HS for as-reported data. Continue with nextOffset using the same query, classification, and aggr_level.',
   annotations: { readOnlyHint: true, openWorldHint: false },
 
   input: z.object({
@@ -27,7 +27,7 @@ export const searchCommoditiesTool = tool('comtrade_search_commodities', {
       .min(1, { error: QUERY_MESSAGE, abort: true })
       .refine((query) => /[\p{L}\p{N}]/u.test(query), { error: QUERY_MESSAGE })
       .describe(
-        'Keyword, partial description, or commodity code prefix. Dots, spaces, and hyphens in a code are ignored, so "0901.11" finds 090111. Examples: "motor vehicles", "8471", "coffee", "84" (HS chapter 84 = machinery).',
+        'Keyword, partial description, or commodity code prefix. Dots, spaces, and hyphens in a code are ignored ("0901.11" finds 090111), and HS classifications (HS, H0–H6) also ignore a leading HS prefix ("HS 090111"). Text matching folds case, accents, curly quotes, Unicode dashes, and &/and, splits terms on whitespace or /, and trims edge punctuation. Examples: "motor vehicles", "8471", "coffee", "84" (HS chapter 84 = machinery).',
       ),
     classification: tradeClassificationSchema
       .default('HS')

@@ -8,17 +8,37 @@ import {
   counterpartNotices,
   mixedPartnerBreakdownNotice,
   partnerCounterpartNotice,
-  partnerOnlyReporterNotice,
+  reporterCounterpartNotice,
 } from '@/mcp-server/tools/reporter-notice.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
 
 /** A partner-only status naming the reporter-valid entry with the same ISO-3 identity. */
-function iso3(name: string, suggestedReporterCode: number): ReporterStatus {
+function iso3(
+  name: string,
+  suggestedReporterCode: number,
+  suggestedReporterName: string,
+): ReporterStatus {
   return {
     referenceStatus: 'partner_only',
     name,
     suggestedReporterCode,
     suggestionBasis: 'iso3',
+    suggestedReporterName,
+  };
+}
+
+/** A reporter-valid status naming an ISO-3 sibling for an out-of-period or expired code. */
+function reporterIso3(
+  name: string,
+  suggestedReporterCode: number,
+  suggestedReporterName: string,
+): ReporterStatus {
+  return {
+    referenceStatus: 'reporter',
+    name,
+    suggestedReporterCode,
+    suggestionBasis: 'iso3',
+    suggestedReporterName,
   };
 }
 
@@ -59,27 +79,33 @@ describe('counterpart notices', () => {
     ],
     [
       250,
-      iso3('Metropolitan France', 251),
-      'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 shares its ISO-3 identity. Retry with reporter_code 251.',
-      'Partner 250 (Metropolitan France) shares its ISO-3 identity with 251. Retry with partner_code 251.',
+      iso3('Metropolitan France', 251, 'France'),
+      'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 (France) shares its ISO-3 identity. Retry with reporter_code 251.',
+      'Partner 250 (Metropolitan France) shares its ISO-3 identity with 251 (France). Retry with partner_code 251.',
     ],
     [
       578,
-      iso3('Norway, excluding Svalbard and Jan Mayen', 579),
-      'Reporter 578 (Norway, excluding Svalbard and Jan Mayen) is a partner-only code in UN Comtrade reference data; reporter 579 shares its ISO-3 identity. Retry with reporter_code 579.',
-      'Partner 578 (Norway, excluding Svalbard and Jan Mayen) shares its ISO-3 identity with 579. Retry with partner_code 579.',
+      iso3('Norway, excluding Svalbard and Jan Mayen', 579, 'Norway'),
+      'Reporter 578 (Norway, excluding Svalbard and Jan Mayen) is a partner-only code in UN Comtrade reference data; reporter 579 (Norway) shares its ISO-3 identity. Retry with reporter_code 579.',
+      'Partner 578 (Norway, excluding Svalbard and Jan Mayen) shares its ISO-3 identity with 579 (Norway). Retry with partner_code 579.',
     ],
     [
       756,
-      iso3('Switzerland', 757),
-      'Reporter 756 (Switzerland) is a partner-only code in UN Comtrade reference data; reporter 757 shares its ISO-3 identity. Retry with reporter_code 757.',
-      'Partner 756 (Switzerland) shares its ISO-3 identity with 757. Retry with partner_code 757.',
+      iso3('Switzerland', 757, 'Switzerland'),
+      'Reporter 756 (Switzerland) is a partner-only code in UN Comtrade reference data; reporter 757 (Switzerland) shares its ISO-3 identity. Retry with reporter_code 757.',
+      'Partner 756 (Switzerland) shares its ISO-3 identity with 757 (Switzerland). Retry with partner_code 757.',
     ],
     [
       840,
-      iso3('United States of America', 842),
-      'Reporter 840 (United States of America) is a partner-only code in UN Comtrade reference data; reporter 842 shares its ISO-3 identity. Retry with reporter_code 842.',
-      'Partner 840 (United States of America) shares its ISO-3 identity with 842. Retry with partner_code 842.',
+      iso3('United States of America', 842, 'USA'),
+      'Reporter 840 (United States of America) is a partner-only code in UN Comtrade reference data; reporter 842 (USA) shares its ISO-3 identity. Retry with reporter_code 842.',
+      'Partner 840 (United States of America) shares its ISO-3 identity with 842 (USA). Retry with partner_code 842.',
+    ],
+    [
+      356,
+      reporterIso3('India (...1974)', 699, 'India'),
+      'Reporter 356 (India (...1974)) is an expired code in UN Comtrade reference data; reporter 699 (India) shares its ISO-3 identity. Retry with reporter_code 699.',
+      'Partner 356 (India (...1974)) is an expired code in UN Comtrade reference data; 699 (India) shares its ISO-3 identity. Retry with partner_code 699.',
     ],
     [
       0,
@@ -108,47 +134,87 @@ describe('counterpart notices', () => {
     [490, { referenceStatus: 'reporter', name: 'Other Asia, nes' }, undefined, undefined],
     [999, { referenceStatus: 'unknown' }, undefined, undefined],
   ])('words code %i as a reporter and as a partner', (code, status, reporter, partner) => {
-    expect(partnerOnlyReporterNotice(code, status)).toBe(reporter);
+    expect(reporterCounterpartNotice(code, status)).toBe(reporter);
     expect(partnerCounterpartNotice(code, status)).toBe(partner);
   });
 
-  it('escapes Markdown in catalog names on both sides', () => {
-    const status: ReporterStatus = {
-      referenceStatus: 'partner_only',
-      name: 'A_*B*_',
-      suggestedReporterCode: 9,
-      suggestionBasis: 'published_under',
-      suggestedReporterName: '[C](x)',
-    };
-    for (const sentence of [
-      partnerOnlyReporterNotice(1, status),
-      partnerCounterpartNotice(1, status),
-    ]) {
-      expect(sentence).toContain('A\\_\\*B\\*\\_');
-      expect(sentence).toContain('\\[C\\](x)');
+  it('uses period-validity wording without partner-only or expired labels when periods are supplied', () => {
+    const preEffective = reporterIso3('India', 356, 'India (...1974)');
+    const repSingle = reporterCounterpartNotice(699, preEffective, 'C', ['1972']);
+    const parSingle = partnerCounterpartNotice(699, preEffective, 'C', ['1972']);
+    expect(repSingle).toBe(
+      'Reporter 699 (India) is not valid for the requested period in UN Comtrade reference data; reporter 356 (India (...1974)) shares its ISO-3 identity. Retry with reporter_code 356.',
+    );
+    expect(parSingle).toBe(
+      'Partner 699 (India) is not valid for the requested period in UN Comtrade reference data; 356 (India (...1974)) shares its ISO-3 identity. Retry with partner_code 356.',
+    );
+    expect(repSingle).not.toMatch(/partner-only|expired/i);
+    expect(parSingle).not.toMatch(/partner-only|expired/i);
+
+    const expired = reporterIso3('India (...1974)', 699, 'India');
+    expect(reporterCounterpartNotice(356, expired, 'C', ['2022', '2023'])).toBe(
+      'Reporter 356 (India (...1974)) is not valid for the requested periods in UN Comtrade reference data; reporter 699 (India) shares its ISO-3 identity. Retry with reporter_code 699.',
+    );
+    expect(partnerCounterpartNotice(356, expired, 'C', ['2022', '2023'])).toBe(
+      'Partner 356 (India (...1974)) is not valid for the requested periods in UN Comtrade reference data; 699 (India) shares its ISO-3 identity. Retry with partner_code 699.',
+    );
+  });
+
+  it('escapes Markdown in catalog names on both sides for published_under and iso3', () => {
+    for (const suggestionBasis of ['published_under', 'iso3'] as const) {
+      const status: ReporterStatus = {
+        referenceStatus: 'partner_only',
+        name: 'A_*B*_',
+        suggestedReporterCode: 9,
+        suggestionBasis,
+        suggestedReporterName: '[C](x)',
+      };
+      for (const sentence of [
+        reporterCounterpartNotice(1, status),
+        partnerCounterpartNotice(1, status),
+      ]) {
+        expect(sentence).toContain('A\\_\\*B\\*\\_');
+        expect(sentence).toContain('\\[C\\](x)');
+      }
     }
   });
 
   describe('counterpartNotices', () => {
     const statuses = new Map<number, ReporterStatus>([
       [158, TAIWAN],
-      [250, iso3('Metropolitan France', 251)],
+      [250, iso3('Metropolitan France', 251, 'France')],
       [0, { referenceStatus: 'partner_only', name: 'World' }],
       [842, { referenceStatus: 'reporter', name: 'USA' }],
     ]);
+    const calls: [number, readonly string[] | undefined, string | undefined][] = [];
     const reference = {
-      getReporterStatus: (code: number): ReporterStatus =>
-        statuses.get(code) ?? { referenceStatus: 'unknown' },
+      getReporterStatus: (
+        code: number,
+        periods?: readonly string[],
+        role?: 'reporter' | 'partner',
+      ): ReporterStatus => {
+        calls.push([code, periods, role]);
+        return statuses.get(code) ?? { referenceStatus: 'unknown' };
+      },
     };
     const REPORTER_158 =
       'Reporter 158 (Taiwan, Province of China) is a partner-only code in UN Comtrade reference data; UN Comtrade publishes its trade under reporter 490 (Other Asia, nes). Retry with reporter_code 490.';
     const PARTNER_250 =
-      'Partner 250 (Metropolitan France) shares its ISO-3 identity with 251. Retry with partner_code 251.';
+      'Partner 250 (Metropolitan France) shares its ISO-3 identity with 251 (France). Retry with partner_code 251.';
 
     it('applies ISO-3 counterpart guidance independently of the goods mapping in services', () => {
       expect(counterpartNotices(reference, 158, 250, 'S')).toEqual([PARTNER_250]);
       expect(counterpartNotices(reference, 250, 158, 'S')).toEqual([
-        'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 shares its ISO-3 identity. Retry with reporter_code 251.',
+        'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 (France) shares its ISO-3 identity. Retry with reporter_code 251.',
+      ]);
+    });
+
+    it('forwards periods and reporter/partner roles to getReporterStatus', () => {
+      calls.length = 0;
+      counterpartNotices(reference, 842, 250, 'C', ['2023']);
+      expect(calls).toEqual([
+        [842, ['2023'], 'reporter'],
+        [250, ['2023'], 'partner'],
       ]);
     });
 

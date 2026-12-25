@@ -12,6 +12,25 @@ import {
 /** Numeric M49 grammar, including unknown codes without catalog membership checks. */
 export const m49Schema = z.number().int().min(0).max(999);
 
+/**
+ * Single M49 reporter code or nonempty array, accepting quoted non-negative integer strings
+ * (e.g. `"152"`, `" 152 "`) while preserving the `anyOf` JSON Schema advertised by tools/list.
+ */
+export function reporterCodeSchema<ArraySchema extends z.ZodArray<typeof m49Schema>>(
+  arraySchema: ArraySchema,
+) {
+  return z.preprocess(
+    (value) => {
+      if (typeof value !== 'string') return value;
+      const trimmed = value.trim();
+      if (!/^\d+$/.test(trimmed)) return value;
+      const parsed = Number(trimmed);
+      return Number.isSafeInteger(parsed) ? parsed : value;
+    },
+    z.union([m49Schema.describe('One M49 reporter code.'), arraySchema]),
+  );
+}
+
 /** A calendar-valid annual year or monthly year/month. */
 export const periodSchema = z
   .string()

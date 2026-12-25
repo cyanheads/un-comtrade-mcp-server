@@ -220,7 +220,7 @@ export const getTopCommoditiesTool = tool('comtrade_get_top_commodities', {
       .string()
       .optional()
       .describe(
-        'Recovery hint when no data is returned, naming the code to query instead of a partner-only reporter_code (250 → 251, 158 → 490) or of a partner_code with a reporter-valid counterpart (840 → 842, 158 → 490); or what a residual row holds when it is on the returned page.',
+        'Recovery hint when confirmed empty data is returned, naming the code to query instead of a partner-only reporter_code (250 → 251, 158 → 490) or of a partner_code with a reporter-valid counterpart (840 → 842, 158 → 490); why incomplete coverage prevented establishing an empty ranking when zero categories were retrieved; or what a residual row holds when it is on the returned page.',
       ),
   },
 
@@ -252,11 +252,31 @@ export const getTopCommoditiesTool = tool('comtrade_get_top_commodities', {
     });
 
     if (result.records.length === 0) {
-      const status = reference.getReporterStatus(input.reporter_code);
-      const counterparts = counterpartNotices(reference, input.reporter_code, input.partner_code);
-      ctx.enrich.notice(
-        `No commodity data found for reporter ${input.reporter_code}, flow=${input.flow_code}, period=${input.period}. ${counterparts.length > 0 ? counterparts.join(' ') : 'Use comtrade_get_data_availability to verify data exists.'}`,
-      );
+      const periods = [input.period];
+      const status = reference.getReporterStatus(input.reporter_code, periods);
+      if (result.coverageComplete) {
+        const counterparts = counterpartNotices(
+          reference,
+          input.reporter_code,
+          input.partner_code,
+          'C',
+          periods,
+        );
+        ctx.enrich.notice(
+          `No commodity data found for reporter ${input.reporter_code}, flow=${input.flow_code}, period=${input.period}. ${counterparts.length > 0 ? counterparts.join(' ') : 'Use comtrade_get_data_availability to verify data exists.'}`,
+        );
+      } else {
+        const scope = input.parent_code
+          ? `level-${input.aggr_level} descendants of parent ${input.parent_code}`
+          : 'matching commodity categories';
+        const unresolved =
+          result.missingCodes.length > 0
+            ? ` ${result.missingCodes.length} ${result.missingCodes.length === 1 ? 'code remains' : 'codes remain'} unresolved in missingCodes.`
+            : '';
+        ctx.enrich.notice(
+          `Incomplete coverage prevented establishing whether ${scope} have trade data for reporter ${input.reporter_code}, flow=${input.flow_code}, period=${input.period}.${unresolved} Retry when UN Comtrade data and HS reference catalogs are available.`,
+        );
+      }
       return {
         commodities: [],
         reporterCode: input.reporter_code,
@@ -361,7 +381,11 @@ export const getTopCommoditiesTool = tool('comtrade_get_top_commodities', {
         `${result.parentCode ? `Parent ${result.parentCode}` : 'TOTAL'} denominator: $${tradeNumberFormat.format(result.denominatorValueUsd)} USD`,
       );
     if (result.truncated) {
-      lines.push('> **Note:** Coverage is incomplete; ranks and shares are withheld.');
+      lines.push(
+        result.commodities.length === 0
+          ? '> **Note:** Coverage is incomplete; no matching categories were retrieved, so empty trade cannot be established.'
+          : '> **Note:** Coverage is incomplete; ranks and shares are withheld.',
+      );
     }
     for (const c of result.commodities) {
       lines.push(

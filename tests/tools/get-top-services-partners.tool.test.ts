@@ -3,6 +3,7 @@
  * @module tests/tools/get-top-services-partners.tool.test
  */
 
+import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -59,7 +60,7 @@ function resultText(result: Awaited<ReturnType<typeof runToolContract>>) {
   return result.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n');
 }
 
-async function runRanking(input: Record<string, unknown> = args) {
+async function runRanking(input: z.input<typeof getTopServicesPartnersTool.input> = args) {
   const result = await runToolContract(getTopServicesPartnersTool, input);
   expect(result.isError).not.toBe(true);
   return {
@@ -268,6 +269,31 @@ it('explains an empty explicit code using its reference scheme', async () => {
   expect(resultText(result)).toContain('Set classification to "EB10"');
 });
 
+it('forwards the period through servicesEmptyNotice for an out-of-period reporter', async () => {
+  stubTrade([]);
+  const lookup = vi.spyOn(getComtradeReferenceService(), 'getReporterStatus').mockReturnValue({
+    referenceStatus: 'reporter',
+    name: 'India (...1974)',
+    suggestedReporterCode: 699,
+    suggestionBasis: 'iso3',
+    suggestedReporterName: 'India',
+  });
+  const result = await runToolContract(getTopServicesPartnersTool, {
+    reporter_code: 356,
+    flow_code: 'X',
+    period: '2023',
+  });
+  expect(lookup).toHaveBeenCalledWith(356, ['2023'], 'reporter');
+  const expected =
+    'Reporter 356 (India (...1974)) is not valid for the requested period in UN Comtrade reference data; reporter 699 (India) shares its ISO-3 identity. Retry with reporter_code 699.';
+  expect(result.structuredContent).toMatchObject({
+    partners: [],
+    totalPartners: 0,
+    notice: expect.stringContaining(expected),
+  });
+  expect(resultText(result)).toContain(expected);
+});
+
 it.each([
   { classificationCode: 'EB10', cmdCode: '200' },
   { isOriginalClassification: false },
@@ -326,7 +352,10 @@ it.each([
   { reporter_code: undefined },
 ])('rejects invalid inputs before retrieval (%o)', async (invalid) => {
   const fetch = stubTrade([]);
-  const result = await runToolContract(getTopServicesPartnersTool, { ...args, ...invalid });
+  const result = await runToolContract(getTopServicesPartnersTool, {
+    ...args,
+    ...invalid,
+  } as unknown as z.input<typeof getTopServicesPartnersTool.input>);
   expect(result.isError).toBe(true);
   expect(result.structuredContent).toMatchObject({
     error: { code: JsonRpcErrorCode.InvalidParams },
@@ -422,3 +451,257 @@ it('propagates cancellation during upstream retrieval', async () => {
   expect(resultText(result).toLowerCase()).toMatch(/abort|cancel/);
   expect(fetch).toHaveBeenCalledOnce();
 });
+
+it('describes World coverage and World shares alongside retrieved-partner shares', () => {
+  expect(getTopServicesPartnersTool.description).toContain('worldValueUsd');
+  expect(getTopServicesPartnersTool.description).toContain('partnerCoverageOfWorldPercent');
+  expect(getTopServicesPartnersTool.description).toContain('shareOfWorldPercent');
+});
+
+it('reports World value, partner coverage of World, and per-row shareOfWorldPercent for Thailand 2023 Travel exports in one request', async () => {
+  const thailandAreas: CountryEntry[] = [
+    ...areas,
+    { id: 156, name: 'China', isGroup: false, validAsReporter: true },
+    { id: 392, name: 'Japan', isGroup: false, validAsReporter: true },
+    { id: 702, name: 'Singapore', isGroup: false, validAsReporter: true },
+    { id: 764, name: 'Thailand', isGroup: false, validAsReporter: true },
+    { id: 899, name: 'Areas, nes', isGroup: false, validAsReporter: false },
+  ];
+  vi.spyOn(getComtradeReferenceService(), 'getCountryByCode').mockImplementation((code) =>
+    thailandAreas.find((area) => area.id === code),
+  );
+  const thailandRow = (partnerCode: number, primaryValue: number) => ({
+    reporterCode: 764,
+    partnerCode,
+    flowCode: 'X',
+    period: '2023',
+    cmdCode: '4',
+    classificationCode: 'EB10',
+    isOriginalClassification: true,
+    primaryValue,
+    motCode: 0,
+    customsCode: 'C00',
+    partner2Code: 0,
+  });
+  const fetch = stubTrade([
+    thailandRow(0, 29665418104.996),
+    thailandRow(156, 5132826640.809),
+    thailandRow(392, 693889693.547),
+    thailandRow(702, 809003425.768),
+    thailandRow(826, 0),
+    thailandRow(842, 1087431663.45),
+    thailandRow(899, 0),
+  ]);
+
+  const { output, text } = await runRanking({
+    reporter_code: 764,
+    flow_code: 'X',
+    period: '2023',
+    service_code: '4',
+  });
+
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(output).toMatchObject({
+    reporterCode: 764,
+    reporterDesc: 'Thailand',
+    period: '2023',
+    flowCode: 'X',
+    serviceCode: '4',
+    classificationCode: 'EB10',
+    isOriginalClassification: true,
+    totalPartners: 6,
+    totalValueUsd: 7723151423.574,
+    worldValueUsd: 29665418104.996,
+    partnerCoverageOfWorldPercent: 26.03,
+    truncated: false,
+  });
+  expect(output.partners[0]).toMatchObject({
+    partnerCode: 156,
+    partnerDesc: 'China',
+    primaryValueUsd: 5132826640.809,
+    rank: 1,
+    sharePercent: 66.46,
+    shareOfWorldPercent: 17.3,
+  });
+  expect(output.partners.find((row) => row.partnerCode === 826)).toMatchObject({
+    primaryValueUsd: 0,
+    sharePercent: 0,
+    shareOfWorldPercent: 0,
+  });
+  expect(output.coverageNotice).toContain('26.03%');
+  expect(output.coverageNotice).toContain('sharePercent');
+  expect(text).toContain('**World total (partner 0):** 29,665,418,104.996 USD');
+  expect(text).toContain('**Partner coverage of World:** 26.03%');
+  expect(text).toContain('- Share: 66.46%\n- Share of World: 17.3%');
+  expect(text).toContain('26.03%');
+});
+
+it('deduplicates identical duplicate World rows cleanly', async () => {
+  stubTrade([tradeRow(0, 400), tradeRow(0, 400), tradeRow(842, 100)]);
+  const { output, text } = await runRanking();
+  expect(output).toMatchObject({
+    worldValueUsd: 400,
+    partnerCoverageOfWorldPercent: 25,
+    partners: [{ partnerCode: 842, sharePercent: 100, shareOfWorldPercent: 25 }],
+  });
+  expect(text).toContain('**World total (partner 0):** 400 USD');
+  expect(text).toContain('**Partner coverage of World:** 25%');
+  expect(text).toContain('- Share of World: 25%');
+});
+
+it.each([
+  ['absent World', [tradeRow(842, 60)]],
+  ['zero World', [tradeRow(0, 0), tradeRow(842, 60)]],
+  ['negative World', [tradeRow(0, -10), tradeRow(842, 60)]],
+  ['missing-value World', [tradeRow(0), tradeRow(842, 60)]],
+  ['conflicting duplicate World', [tradeRow(0, 400), tradeRow(0, 350), tradeRow(842, 60)]],
+  [
+    'conflicting duplicate World returning to first value',
+    [tradeRow(0, 400), tradeRow(0, 350), tradeRow(0, 400), tradeRow(842, 60)],
+  ],
+  ['missing then positive World', [tradeRow(0), tradeRow(0, 400), tradeRow(842, 60)]],
+] as const)('omits World fields and notice for %s', async (_label, data) => {
+  stubTrade([...data]);
+  const { output, text } = await runRanking();
+  expect(output).not.toHaveProperty('worldValueUsd');
+  expect(output).not.toHaveProperty('partnerCoverageOfWorldPercent');
+  expect(output.partners[0]).not.toHaveProperty('shareOfWorldPercent');
+  expect(output.coverageNotice).toBe(
+    'Shares use eligible retrieved partner values, excluding World and known overlapping groups.',
+  );
+  expect(text).not.toContain('World total (partner 0)');
+  expect(text).not.toContain('Partner coverage of World');
+  expect(text).not.toContain('Share of World:');
+});
+
+it.each([
+  ['exact 100%', 100, 100],
+  ['rounds to 100%', 99998, 100000],
+] as const)(
+  'emits 100% coverage without an under- or over-coverage notice (%s)',
+  async (_label, partnerValue, worldValue) => {
+    stubTrade([tradeRow(0, worldValue), tradeRow(842, partnerValue)]);
+    const { output, text } = await runRanking();
+    expect(output).toMatchObject({
+      worldValueUsd: worldValue,
+      partnerCoverageOfWorldPercent: 100,
+      partners: [{ partnerCode: 842, sharePercent: 100, shareOfWorldPercent: 100 }],
+    });
+    expect(output.coverageNotice).toBe(
+      'Shares use eligible retrieved partner values, excluding World and known overlapping groups.',
+    );
+    expect(text).toContain('**Partner coverage of World:** 100%');
+    expect(text).toContain('- Share of World: 100%');
+  },
+);
+
+it('reports coverage above 100% and notes that retrieved partner values exceed World', async () => {
+  stubTrade([tradeRow(0, 100), tradeRow(842, 80), tradeRow(490, 45)]);
+  const { output, text } = await runRanking();
+  expect(output).toMatchObject({
+    worldValueUsd: 100,
+    totalValueUsd: 125,
+    partnerCoverageOfWorldPercent: 125,
+    partners: [
+      { partnerCode: 842, sharePercent: 64, shareOfWorldPercent: 80 },
+      { partnerCode: 490, sharePercent: 36, shareOfWorldPercent: 45 },
+    ],
+  });
+  expect(output.coverageNotice).toContain('125%');
+  expect(output.coverageNotice).toContain('exceeding World');
+  expect(text).toContain('**Partner coverage of World:** 125%');
+  expect(text).toContain('exceeding World');
+});
+
+it('keeps worldValueUsd on a World-only series while omitting partnerCoverageOfWorldPercent', async () => {
+  stubTrade([tradeRow(0, 400)]);
+  const { output, text } = await runRanking();
+  expect(output).toMatchObject({
+    partners: [],
+    totalPartners: 0,
+    worldValueUsd: 400,
+  });
+  expect(output).not.toHaveProperty('totalValueUsd');
+  expect(output).not.toHaveProperty('partnerCoverageOfWorldPercent');
+  expect(text).toContain('**World total (partner 0):** 400 USD');
+  expect(text).not.toContain('Partner coverage of World');
+});
+
+it('keeps worldValueUsd while withholding World percentages when partner values are unresolved', async () => {
+  stubTrade([tradeRow(0, 400), tradeRow(842, 60), tradeRow(842, 50)]);
+  const { output, text } = await runRanking();
+  expect(output.worldValueUsd).toBe(400);
+  expect(output).not.toHaveProperty('partnerCoverageOfWorldPercent');
+  expect(output.partners[0]).not.toHaveProperty('shareOfWorldPercent');
+  expect(text).toContain('**World total (partner 0):** 400 USD');
+  expect(text).not.toContain('Partner coverage of World');
+  expect(text).not.toContain('Share of World:');
+});
+
+it('keeps worldValueUsd while withholding World percentages when the preview response is truncated', async () => {
+  const capped = Array.from({ length: 499 }, () => tradeRow(0, 400));
+  stubTrade([...capped, tradeRow(842, 60)]);
+  const { output, text } = await runRanking();
+  expect(output).toMatchObject({ truncated: true, worldValueUsd: 400 });
+  expect(output).not.toHaveProperty('partnerCoverageOfWorldPercent');
+  expect(output.partners[0]).not.toHaveProperty('shareOfWorldPercent');
+  expect(text).toContain('**World total (partner 0):** 400 USD');
+  expect(text).not.toContain('Partner coverage of World');
+  expect(text).not.toContain('Share of World:');
+});
+
+it('reports 0% World coverage and 0% World share when all retrieved partners report zero beside positive World', async () => {
+  stubTrade([tradeRow(0, 400), tradeRow(842, 0)]);
+  const { output, text } = await runRanking();
+  expect(output).toMatchObject({
+    totalValueUsd: 0,
+    worldValueUsd: 400,
+    partnerCoverageOfWorldPercent: 0,
+    partners: [{ partnerCode: 842, primaryValueUsd: 0, rank: 1, shareOfWorldPercent: 0 }],
+  });
+  expect(output.partners[0]).not.toHaveProperty('sharePercent');
+  expect(output.coverageNotice).toContain('0% of the reported World total');
+  expect(text).toContain('**Partner coverage of World:** 0%');
+  expect(text).toContain('- Share of World: 0%');
+});
+
+it('omits all World fields on an unresolved multi-scheme series', async () => {
+  stubTrade([
+    tradeRow(0, 400),
+    tradeRow(842, 60),
+    { ...tradeRow(0, 400), classificationCode: 'EB10', cmdCode: '200' },
+  ]);
+  const { output, text } = await runRanking();
+  expect(output).not.toHaveProperty('worldValueUsd');
+  expect(output).not.toHaveProperty('partnerCoverageOfWorldPercent');
+  expect(text).not.toContain('World total (partner 0)');
+  expect(text).not.toContain('Partner coverage of World');
+});
+
+it.each([
+  ['total services', undefined, 'No matching total services rows were returned.'],
+  ['explicit service code', '4', 'No rows matched the requested services category.'],
+] as const)(
+  'does not assert no rows exist when a truncated preview slice has zero surviving %s rows',
+  async (_label, serviceCode, falseEmptySentence) => {
+    const entries = Array.from({ length: 500 }, () => ({ ...tradeRow(842, 60), cmdCode: 'SG' }));
+    const fetch = stubTrade(entries);
+    const result = await runToolContract(getTopServicesPartnersTool, {
+      ...args,
+      ...(serviceCode !== undefined && { service_code: serviceCode }),
+    });
+    expect(result.isError).not.toBe(true);
+    expect(fetch).toHaveBeenCalledOnce();
+    const output = getTopServicesPartnersTool.output.parse(result.structuredContent);
+    expect(output).toMatchObject({
+      partners: [],
+      totalPartners: 0,
+      truncated: true,
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(output.coverageNotice).toContain('reached 500 records');
+    expect(output.coverageNotice).toContain('Ranks and shares are withheld.');
+    expect(output.coverageNotice).not.toContain(falseEmptySentence);
+    expect(resultText(result)).not.toContain(falseEmptySentence);
+  },
+);

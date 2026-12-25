@@ -37,28 +37,27 @@ export interface CountryEntry {
 export type CountryMatch = CountryEntry & { standsInFor?: CountryEntry };
 
 /**
- * The reporter-valid code to query instead of a partner-only one, by basis: `iso3`, the entry
- * sharing its ISO-3 identity, current before expired (250 Metropolitan France → 251 France);
+ * The reporter-valid code to query instead of a partner-only or out-of-period code, by basis:
+ * `iso3`, the entry sharing its ISO-3 identity valid for the requested period(s) (or current when
+ * no period is given), e.g. 250 Metropolitan France → 251 France or 356 India (...1974) → 699 India;
  * `published_under`, the code UN Comtrade publishes the entity's goods trade under, which neither
  * catalog links to it (158 → 490 Other Asia, nes).
  */
 type ReporterSuggestion =
   | { suggestedReporterCode?: undefined }
-  | { suggestedReporterCode: number; suggestionBasis: 'iso3' }
   | {
       suggestedReporterCode: number;
-      suggestionBasis: 'published_under';
+      suggestionBasis: 'iso3' | 'published_under';
       /** Catalog name of the suggested code. */
       suggestedReporterName: string;
     };
 
 /**
- * How the startup reference index classifies a code used as a reporter. It annotates empty
- * results only: a dropped Reporters.json row can make a real reporter read as partner-only.
+ * How the startup reference index classifies a code used as a reporter or partner. It annotates
+ * empty results only: a dropped Reporters.json row can make a real reporter read as partner-only.
  */
 export type ReporterStatus =
-  | { referenceStatus: 'reporter'; name: string }
-  | ({ referenceStatus: 'partner_only'; name: string } & ReporterSuggestion)
+  | ({ referenceStatus: 'reporter' | 'partner_only'; name: string } & ReporterSuggestion)
   | { referenceStatus: 'unknown' };
 
 /** An HS commodity code entry (goods). */

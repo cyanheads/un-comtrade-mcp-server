@@ -1,0 +1,29 @@
+{
+  "elapsedTime": "0.20 secs",
+  "count": 1,
+  "data": [
+    {
+      "datasetCode": 20414199601042000,
+      "typeCode": "C",
+      "freqCode": "A",
+      "period": 1996,
+      "reporterCode": 414,
+      "reporterISO": "KWT",
+      "reporterDesc": "Kuwait",
+      "classificationCode": "B4",
+      "classificationSearchCode": "B4",
+      "isOriginalClassification": false,
+      "isExtendedFlowCode": false,
+      "isExtendedPartnerCode": true,
+      "isExtendedPartner2Code": false,
+      "isExtendedCmdCode": true,
+      "isExtendedCustomsCode": false,
+      "isExtendedMotCode": false,
+      "totalRecords": 3445,
+      "datasetChecksum": 692048976,
+      "firstReleased": "2025-04-11T21:50:01.2033333",
+      "lastReleased": "2025-04-11T21:50:01.2033333"
+    }
+  ],
+  "error": ""
+}

@@ -38,7 +38,7 @@ interface PartnerValue {
 export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partners', {
   title: 'Get Top Services Trading Partners',
   description:
-    'Rank partners of one reporter by trade value for a single annual EBOPS series. Omit service_code for total services, or use comtrade_list_service_categories to find one category. EB serves original reports, while EB10 and EB02 serve converted series. Shares divide by the sum of eligible retrieved partners before the display limit. Read coverageNotice before interpreting the ranking.',
+    'Rank partners of one reporter by trade value for a single annual EBOPS series. Omit service_code for total services, or use comtrade_list_service_categories to find one category. EB serves original reports, while EB10 and EB02 serve converted series. sharePercent divides by the sum of eligible retrieved partners before the display limit; when the response includes an unambiguous positive World total, worldValueUsd, partnerCoverageOfWorldPercent and per-partner shareOfWorldPercent show coverage and shares against World. Read coverageNotice before interpreting the ranking.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   errors: [
     {
@@ -116,6 +116,12 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
               .number()
               .optional()
               .describe('Percentage of the eligible retrieved partner value.'),
+            shareOfWorldPercent: z
+              .number()
+              .optional()
+              .describe(
+                'Percentage of the reported World value when World is unambiguous and positive and the series can be ranked.',
+              ),
           })
           .describe('One partner in the selected services series.'),
       )
@@ -138,6 +144,18 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
       .number()
       .optional()
       .describe('Sum of eligible retrieved partner values before the limit, when all are known.'),
+    worldValueUsd: z
+      .number()
+      .optional()
+      .describe(
+        'Reported World (partner 0) trade value in USD for this series when unambiguous and positive.',
+      ),
+    partnerCoverageOfWorldPercent: z
+      .number()
+      .optional()
+      .describe(
+        'Retrieved partner total as a percentage of worldValueUsd when World is unambiguous and positive and the series can be ranked.',
+      ),
     truncated: z.boolean().describe('True when the upstream retrieval was capped or incomplete.'),
     coverageNotice: z
       .string()
@@ -197,12 +215,24 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
         : undefined;
 
     const byPartner = new Map<number, PartnerValue>();
+    let worldSeen = false;
+    let worldRawValue: number | undefined;
+    let worldConflicting = false;
     if (singleScheme && !conflictingProvenance) {
       for (const row of rows) {
         const { partnerCode } = row;
+        if (partnerCode === 0) {
+          if (!worldSeen) {
+            worldSeen = true;
+            worldRawValue = row.primaryValue;
+          } else if (worldRawValue !== row.primaryValue) {
+            worldConflicting = true;
+          }
+          continue;
+        }
         const area = reference.getCountryByCode(partnerCode);
         // Comtrade marks Other Asia, nes as a group despite its distinct area identity.
-        if (partnerCode === 0 || (area?.isGroup && partnerCode !== 490)) continue;
+        if (area?.isGroup && partnerCode !== 490) continue;
         const previous = byPartner.get(partnerCode);
         if (previous) {
           if (previous.primaryValueUsd !== row.primaryValue) delete previous.primaryValueUsd;
@@ -215,6 +245,14 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
         });
       }
     }
+    const worldValueUsd =
+      worldSeen &&
+      !worldConflicting &&
+      worldRawValue !== undefined &&
+      Number.isFinite(worldRawValue) &&
+      worldRawValue > 0
+        ? worldRawValue
+        : undefined;
     const sorted = [...byPartner.values()].sort(
       (a, b) =>
         (b.primaryValueUsd ?? -Infinity) - (a.primaryValueUsd ?? -Infinity) ||
@@ -229,6 +267,10 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
     const truncated = result.truncated || Boolean(result.failedPeriods?.length);
     const unresolvedSeries = rows.length > 0 && (!singleScheme || conflictingProvenance);
     const canRank = !truncated && !unresolvedSeries && !unresolvedValues;
+    const partnerCoverageOfWorldPercent =
+      canRank && worldValueUsd !== undefined && totalValueUsd !== undefined
+        ? Number(((totalValueUsd / worldValueUsd) * 100).toFixed(2))
+        : undefined;
     const coverage = [
       'Shares use eligible retrieved partner values, excluding World and known overlapping groups.',
     ];
@@ -237,17 +279,29 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
       coverage.push('Returned rows do not identify one compatible services series.');
     if (unresolvedValues) coverage.push('Some partners have missing or conflicting trade values.');
     if (rows.length === 0) {
-      coverage.push(
-        requestedCode === undefined
-          ? 'No matching total services rows were returned.'
-          : 'No rows matched the requested services category.',
-      );
-      if (!truncated)
+      if (!truncated) {
+        coverage.push(
+          requestedCode === undefined
+            ? 'No matching total services rows were returned.'
+            : 'No rows matched the requested services category.',
+        );
         ctx.enrich.notice(
           await servicesEmptyNotice(input, classification, [period], ctx.signal, deadlineAt),
         );
+      }
     } else if (totalPartners === 0 && !unresolvedSeries) {
       coverage.push('No eligible partner breakdown was returned for this series.');
+    }
+    if (partnerCoverageOfWorldPercent !== undefined) {
+      if (partnerCoverageOfWorldPercent < 100) {
+        coverage.push(
+          `Retrieved partners account for ${partnerCoverageOfWorldPercent}% of the reported World total; sharePercent divides by retrieved partners rather than World.`,
+        );
+      } else if (partnerCoverageOfWorldPercent > 100) {
+        coverage.push(
+          `Retrieved partner values total ${partnerCoverageOfWorldPercent}% of the reported World total, exceeding World.`,
+        );
+      }
     }
     if (!canRank) coverage.push('Ranks and shares are withheld.');
 
@@ -261,6 +315,11 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
           totalValueUsd > 0 &&
           row.primaryValueUsd !== undefined && {
             sharePercent: Number(((row.primaryValueUsd / totalValueUsd) * 100).toFixed(2)),
+          }),
+        ...(canRank &&
+          worldValueUsd !== undefined &&
+          row.primaryValueUsd !== undefined && {
+            shareOfWorldPercent: Number(((row.primaryValueUsd / worldValueUsd) * 100).toFixed(2)),
           }),
       })),
       reporterCode,
@@ -276,6 +335,8 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
       ...(isOriginalClassification !== undefined && { isOriginalClassification }),
       totalPartners,
       ...(totalValueUsd !== undefined && { totalValueUsd }),
+      ...(worldValueUsd !== undefined && { worldValueUsd }),
+      ...(partnerCoverageOfWorldPercent !== undefined && { partnerCoverageOfWorldPercent }),
       truncated,
       coverageNotice: coverage.join(' '),
     };
@@ -300,12 +361,20 @@ export const getTopServicesPartnersTool = tool('comtrade_get_top_services_partne
       lines.push(
         `**Total value of retrieved partners:** ${tradeNumberFormat.format(result.totalValueUsd)} USD`,
       );
+    if (result.worldValueUsd !== undefined)
+      lines.push(
+        `**World total (partner 0):** ${tradeNumberFormat.format(result.worldValueUsd)} USD`,
+      );
+    if (result.partnerCoverageOfWorldPercent !== undefined)
+      lines.push(`**Partner coverage of World:** ${result.partnerCoverageOfWorldPercent}%`);
     for (const row of result.partners) {
       lines.push(`\n**${escapeMarkdownInline(row.partnerDesc)}** (code ${row.partnerCode})`);
       if (row.primaryValueUsd !== undefined)
         lines.push(`- Value: ${tradeNumberFormat.format(row.primaryValueUsd)} USD`);
       if (row.rank !== undefined) lines.push(`- Rank: ${row.rank}`);
       if (row.sharePercent !== undefined) lines.push(`- Share: ${row.sharePercent}%`);
+      if (row.shareOfWorldPercent !== undefined)
+        lines.push(`- Share of World: ${row.shareOfWorldPercent}%`);
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

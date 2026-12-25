@@ -4,6 +4,8 @@
  * @module tests/services/comtrade-data-service.test
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ComtradeDataService,
@@ -13,6 +15,9 @@ import {
   type ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
+
+const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
+const readPreviewFixture = (name: string) => readFileSync(join(PREVIEW_FIXTURES, name), 'utf8');
 
 // ── Shared mock setup ─────────────────────────────────────────────────────────
 
@@ -543,6 +548,157 @@ describe('ComtradeDataService.fetchTradeData', () => {
 
       // All 3 fixture rows should survive — services data doesn't have dimension expansion
       expect(result.records).toHaveLength(3);
+    });
+  });
+
+  describe('characterization — isReported preservation on live captures', () => {
+    const fetchWithTimers = async (
+      params: Parameters<ComtradeDataService['fetchTradeData']>[0],
+    ) => {
+      const pending = svc.fetchTradeData(params);
+      await vi.runAllTimersAsync();
+      return pending;
+    };
+
+    it('preserves isReported values across USA 8541 + subheadings, Algeria 2000 270900, and USA 2022 services', async () => {
+      stubFetch(readPreviewFixture('preview-90-usa-chn-2023-8541-and-subheadings-m.json'));
+      const usaGoods = await fetchWithTimers({
+        reporterCode: 842,
+        partnerCode: 156,
+        flowCode: 'M',
+        period: '2023',
+        cmdCode: '8541,854110',
+      });
+      expect(usaGoods.records.find((r) => r.cmdCode === '8541')?.isReported).toBe(false);
+      expect(
+        usaGoods.records.filter((r) => r.cmdCode !== '8541').every((r) => r.isReported === true),
+      ).toBe(true);
+
+      stubFetch(readPreviewFixture('preview-90-dza-2000-270900-x.json'));
+      const dza = await fetchWithTimers({
+        reporterCode: 12,
+        flowCode: 'X',
+        period: '2000',
+        cmdCode: '270900',
+      });
+      const dzaWorld = dza.records.find((r) => r.partnerCode === 0);
+      expect(dzaWorld?.primaryValue).toBe(9_254_355_457);
+      expect(dzaWorld?.isReported).toBe(false);
+      expect(dza.records.every((r) => r.isReported === false)).toBe(true);
+
+      stubFetch(readPreviewFixture('preview-90-usa-services-2022-all-x.json'));
+      const usaServices = await fetchWithTimers({
+        reporterCode: 842,
+        partnerCode: 0,
+        flowCode: 'X',
+        period: '2022',
+        typeCode: 'S',
+        classificationCode: 'EB',
+      });
+      expect(usaServices.records).toHaveLength(16);
+      expect(usaServices.records.every((r) => r.isReported === true)).toBe(true);
+    });
+  });
+
+  describe('issue #90 — isAggregate mapping on goods and services', () => {
+    const fetchWithTimers = async (
+      params: Parameters<ComtradeDataService['fetchTradeData']>[0],
+    ) => {
+      const pending = svc.fetchTradeData(params);
+      await vi.runAllTimersAsync();
+      return pending;
+    };
+
+    it('maps isAggregate true and false on captured goods and services rows without changing isReported', async () => {
+      stubFetch(readPreviewFixture('preview-90-usa-chn-2023-8541-and-subheadings-m.json'));
+      const usaGoods = await fetchWithTimers({
+        reporterCode: 842,
+        partnerCode: 156,
+        flowCode: 'M',
+        period: '2023',
+        cmdCode: '8541,854110',
+      });
+      const heading = usaGoods.records.find((r) => r.cmdCode === '8541');
+      expect(heading).toMatchObject({
+        primaryValue: 722_919_755,
+        isReported: false,
+        isAggregate: true,
+        isQtyEstimated: true,
+      });
+      const subheadings = usaGoods.records.filter((r) => r.cmdCode !== '8541');
+      expect(subheadings).toHaveLength(12);
+      expect(subheadings.every((r) => r.isReported === true && r.isAggregate === false)).toBe(true);
+
+      stubFetch(readPreviewFixture('preview-90-dza-2000-270900-x.json'));
+      const dza = await fetchWithTimers({
+        reporterCode: 12,
+        flowCode: 'X',
+        period: '2000',
+        cmdCode: '270900',
+      });
+      expect(dza.records.find((r) => r.partnerCode === 0)).toMatchObject({
+        primaryValue: 9_254_355_457,
+        isReported: false,
+        isAggregate: false,
+        isQtyEstimated: false,
+        isNetWgtEstimated: false,
+      });
+
+      stubFetch(readPreviewFixture('preview-90-usa-services-2022-all-x.json'));
+      const usaServices = await fetchWithTimers({
+        reporterCode: 842,
+        partnerCode: 0,
+        flowCode: 'X',
+        period: '2022',
+        typeCode: 'S',
+        classificationCode: 'EB',
+      });
+      expect(usaServices.records).toHaveLength(16);
+      expect(
+        usaServices.records.every((r) => r.isReported === true && r.isAggregate === false),
+      ).toBe(true);
+    });
+
+    it('omits isAggregate when upstream supplies null or omits it', async () => {
+      stubFetch(
+        makeResponse([
+          {
+            reporterCode: 276,
+            partnerCode: 0,
+            flowCode: 'X',
+            cmdCode: '10',
+            period: '2022',
+            primaryValue: 100,
+            motCode: 0,
+            customsCode: 'C00',
+            partner2Code: 0,
+            isReported: false,
+            isAggregate: null,
+          },
+          {
+            reporterCode: 276,
+            partnerCode: 0,
+            flowCode: 'X',
+            cmdCode: '27',
+            period: '2022',
+            primaryValue: 200,
+            motCode: 0,
+            customsCode: 'C00',
+            partner2Code: 0,
+            isReported: true,
+          },
+        ]),
+      );
+      const result = await fetchWithTimers({
+        reporterCode: 276,
+        partnerCode: 0,
+        flowCode: 'X',
+        period: '2022',
+        cmdCode: '10,27',
+      });
+      expect(result.records).toHaveLength(2);
+      expect(result.records[0]).not.toHaveProperty('isAggregate');
+      expect(result.records[1]).not.toHaveProperty('isAggregate');
     });
   });
 });

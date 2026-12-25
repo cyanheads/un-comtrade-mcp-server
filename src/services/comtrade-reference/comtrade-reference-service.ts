@@ -68,30 +68,173 @@ function isExpired(entry: CountryEntry, today: string): boolean {
   return entry.entryExpiredDate !== undefined && entry.entryExpiredDate < today;
 }
 
+/** Date bounds `[start, end]` (`YYYY-MM-DD`) covered by an annual (`YYYY`) or monthly (`YYYYMM`) period. */
+function periodBounds(period: string): readonly [string, string] | undefined {
+  if (/^\d{4}$/.test(period)) return [`${period}-01-01`, `${period}-12-31`];
+  if (/^\d{6}$/.test(period)) {
+    const year = period.slice(0, 4);
+    const month = period.slice(4, 6);
+    return [`${year}-${month}-01`, `${year}-${month}-31`];
+  }
+  return;
+}
+
+/** Whether `entry`'s `[entryEffectiveDate, entryExpiredDate]` overlaps `[pStart, pEnd]`. */
+function isValidInPeriod(entry: CountryEntry, [pStart, pEnd]: readonly [string, string]): boolean {
+  return (
+    (entry.entryEffectiveDate === undefined || entry.entryEffectiveDate <= pEnd) &&
+    (entry.entryExpiredDate === undefined || entry.entryExpiredDate >= pStart)
+  );
+}
+
 const COMBINING_MARKS = /\p{M}/gu;
+const SINGLE_CURLY_QUOTES = /[‘’‚‛ʼʹ′]/gu;
+const DOUBLE_CURLY_QUOTES = /[“”„‟″]/gu;
+const UNICODE_DASHES = /[\p{Pd}\u2212]/gu;
+const WHITESPACE_RUN = /\s+/gu;
+const NON_ALNUM_RUN = /[^\p{L}\p{N}]+/gu;
+const WHOLE_WORD_ST = /(?<![\p{L}\p{N}])st(?![\p{L}\p{N}])(?:\.(?![\p{L}\p{N}]))?/gu;
+const DOTTED_INITIALISM = /^[\p{L}\p{N}](?:\.[\p{L}\p{N}])+\.?$/u;
+const COUNTRY_STOP_WORDS = new Set(['and', 'the']);
+const CATALOG_TERM_SEPARATORS = /[\s/]+/u;
+const HS_CLASSIFICATIONS = new Set<string>(['HS', ...HS_EDITIONS]);
+
+type CatalogCodeMode = 'none' | 'goods' | 'hs';
 
 /**
- * Fold country text for comparison: lowercase with the locale-insensitive mapping, strip
- * diacritics, trim. Lowercasing comes first, since stripping marks first can change which sigma a
- * capital Σ becomes. Marks are stripped before NFD as well as after it: canonical reordering is
- * quadratic in the length of a run of combining marks, and with the input's own marks gone a run
- * is at most one character's decomposition. Every Unicode non-starter is a mark, so the early
- * strip changes no result.
+ * Lowercase with the locale-insensitive mapping and strip diacritics. Lowercasing comes first,
+ * since stripping marks first can change which sigma a capital Σ becomes. Marks are stripped
+ * before NFD as well as after it: canonical reordering is quadratic in the length of a run of
+ * combining marks, and with the input's own marks gone a run is at most one character's
+ * decomposition. Every Unicode non-starter is a mark, so the early strip changes no result.
  */
-function normalizeCountryText(text: string): string {
+function stripAccents(text: string): string {
   return text
     .toLowerCase()
     .replace(COMBINING_MARKS, '')
     .normalize('NFD')
-    .replace(COMBINING_MARKS, '')
-    .trim();
+    .replace(COMBINING_MARKS, '');
 }
 
-/** Additional comparison for already-folded catalog names and official notes. */
+/** Fold country text for raw comparison: lowercase, strip diacritics, trim. */
+function normalizeCountryText(text: string): string {
+  return stripAccents(text).trim();
+}
+
+/**
+ * Additional fold for already-normalized country names, official notes, and aliases: expand
+ * whole-word `st`/`st.` before dropping periods (so `St. Lucia` → `saint lucia` without turning
+ * `S.T.` into `saint`), read `&` as `and`, collapse other non-alphanumeric runs to single spaces,
+ * and drop the whole words `and` and `the`. Strictly O(n) in text length.
+ */
 function foldCountryName(text: string): string {
-  return text
-    .replace(/[’‘ʼ]/gu, "'")
-    .replace(/(?<![\p{L}\p{N}])st(?![\p{L}\p{N}])(?:\.(?![\p{L}\p{N}]))?/gu, 'saint');
+  const expanded = text
+    .replace(SINGLE_CURLY_QUOTES, "'")
+    .replace(WHOLE_WORD_ST, 'saint')
+    .replaceAll('.', '')
+    .replaceAll('&', ' and ')
+    .replace(NON_ALNUM_RUN, ' ')
+    .trim();
+  if (expanded === '') return '';
+  return expanded
+    .split(' ')
+    .filter((word) => !COUNTRY_STOP_WORDS.has(word))
+    .join(' ');
+}
+
+/**
+ * Strip a leading `"the"` followed by whitespace, returning the remaining text or `undefined`.
+ */
+function stripLeadingThe(query: string): string | undefined {
+  if (!query.startsWith('the')) return undefined;
+  const rest = query.slice(3);
+  const trimmed = rest.trimStart();
+  return trimmed.length > 0 && trimmed.length < rest.length ? trimmed : undefined;
+}
+
+/**
+ * Extract the collapsed code from a dotted initialism such as `"u.s."`, `"d.e"`, `"a.n.d."`,
+ * `"u.k."`, or `"the u.s."`. Returns undefined for any other query.
+ */
+function dottedInitialismCode(query: string): string | undefined {
+  const rest = stripLeadingThe(query) ?? query;
+  if (!DOTTED_INITIALISM.test(rest)) return undefined;
+  return rest.replaceAll('.', '');
+}
+
+/**
+ * Expand `&` to ` and ` in multi-word phrases (`iron & steel`, `iron&steel`, `notes 1 & 2`)
+ * while preserving single-letter initialisms (`r&d`, `r & d`, `m&a`, `b&b`, `s&p`, `a & b`,
+ * `at&t`) so they never explode into unrelated substring matches. Input is already lowercased
+ * with whitespace collapsed to single spaces. Strictly O(n).
+ */
+function expandCatalogAmpersands(text: string): string {
+  if (!text.includes('&')) return text;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let i = text.indexOf('&'); i >= 0; i = text.indexOf('&', i + 1)) {
+    const leftSpace = i > 0 && text.charCodeAt(i - 1) === 0x20;
+    const leftEnd = leftSpace ? i - 1 : i;
+    const leftIsWord = leftEnd > 0 && isWordCharacterAt(text, leftEnd - 1);
+    const leftIsSingleLetter =
+      leftEnd > 0 && isLetterAt(text, leftEnd - 1) && !isWordCharacterAt(text, leftEnd - 2);
+
+    const rightSpace = i + 1 < text.length && text.charCodeAt(i + 1) === 0x20;
+    const rightStart = rightSpace ? i + 2 : i + 1;
+    const rightIsWord = rightStart < text.length && isWordCharacterAt(text, rightStart);
+    const rightIsSingleLetter =
+      rightStart < text.length &&
+      isLetterAt(text, rightStart) &&
+      !isWordCharacterAt(text, rightStart + 1);
+
+    if (leftIsSingleLetter && rightIsSingleLetter) {
+      const sliceEnd = leftSpace ? i - 1 : i;
+      if (sliceEnd >= cursor) parts.push(text.slice(cursor, sliceEnd));
+      parts.push('&');
+      cursor = rightStart;
+    } else if (
+      !leftSpace &&
+      !rightSpace &&
+      leftIsWord &&
+      rightIsWord &&
+      (leftIsSingleLetter || rightIsSingleLetter)
+    ) {
+      parts.push(text.slice(cursor, i + 1));
+      cursor = i + 1;
+    } else {
+      parts.push(text.slice(cursor, i), ' and ');
+      cursor = i + 1;
+    }
+  }
+  parts.push(text.slice(cursor));
+  return parts.join('').replace(WHITESPACE_RUN, ' ').trim();
+}
+
+/**
+ * Fold catalog query or description text: lowercase, strip diacritics, map curly quotes/apostrophes
+ * and Unicode dashes to ASCII, collapse whitespace runs to one space, and expand multi-word `&` to
+ * `and` while preserving single-letter `&` initialisms. Every step is strictly O(n).
+ */
+function foldCatalogText(text: string): string {
+  const normalized = stripAccents(text)
+    .replace(SINGLE_CURLY_QUOTES, "'")
+    .replace(DOUBLE_CURLY_QUOTES, '"')
+    .replace(UNICODE_DASHES, '-')
+    .replace(WHITESPACE_RUN, ' ')
+    .trim();
+  return expandCatalogAmpersands(normalized);
+}
+
+/** Folded description per catalog entry, computed on first search; entries are never mutated once indexed. */
+const foldedCatalogTexts = new WeakMap<{ text: string }, string>();
+
+function getFoldedCatalogText(entry: { text: string }): string {
+  let folded = foldedCatalogTexts.get(entry);
+  if (folded === undefined) {
+    folded = foldCatalogText(entry.text);
+    foldedCatalogTexts.set(entry, folded);
+  }
+  return folded;
 }
 
 /**
@@ -120,7 +263,7 @@ const COUNTRY_ALIASES = new Map(
       ['East Timor', 626], // Timor-Leste
       ['DRC', 180], // Dem. Rep. of the Congo
     ] as const
-  ).map(([name, code]) => [normalizeCountryText(name), code]),
+  ).map(([name, code]) => [foldCountryName(normalizeCountryText(name)), code]),
 );
 
 /**
@@ -153,6 +296,8 @@ function countryMatchTier(
   entry: CountryEntry,
   query: string,
   nameQuery: string,
+  exactOnly = false,
+  theExactQuery?: string,
 ): CountryMatchTier | undefined {
   let keys = countrySearchKeys.get(entry);
   if (!keys) {
@@ -166,9 +311,14 @@ function countryMatchTier(
     };
     countrySearchKeys.set(entry, keys);
   }
-  if (keys.exact.includes(query) || (nameQuery !== '' && keys.foldedNames.includes(nameQuery))) {
+  if (
+    keys.exact.includes(query) ||
+    (theExactQuery !== undefined && keys.exact.includes(theExactQuery)) ||
+    (nameQuery !== '' && keys.foldedNames.includes(nameQuery))
+  ) {
     return 0;
   }
+  if (exactOnly) return undefined;
   if (keys.texts.some((text) => text.includes(query))) return 1;
   if (nameQuery !== '' && keys.foldedNames.some((text) => text.includes(nameQuery))) return 1;
   return undefined;
@@ -181,6 +331,26 @@ function keepBestTier<K>(tiers: Map<K, CountryMatchTier>, key: K, tier: CountryM
 }
 
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+const LETTER = /\p{L}/u;
+
+/** Whether `text` holds a letter of any script at `index` (input is already lowercased). */
+function isLetterAt(text: string, index: number): boolean {
+  const unit = text.charCodeAt(index);
+  if (Number.isNaN(unit)) return false;
+  if (unit < 0x80) return unit >= 0x61 && unit <= 0x7a;
+  return LETTER.test(text.charAt(index));
+}
+
+function isWordCodePoint(codePoint: number): boolean {
+  if (codePoint < 0x80) {
+    return (
+      (codePoint >= 0x30 && codePoint <= 0x39) ||
+      (codePoint >= 0x41 && codePoint <= 0x5a) ||
+      (codePoint >= 0x61 && codePoint <= 0x7a)
+    );
+  }
+  return LETTER_OR_DIGIT.test(String.fromCodePoint(codePoint));
+}
 
 /**
  * Whether `text` holds a letter or digit of any script at `index`, a character that joins a match
@@ -200,18 +370,56 @@ function isWordCharacterAt(text: string, index: number): boolean {
   return LETTER_OR_DIGIT.test(text.charAt(index));
 }
 
+/** Strip leading and trailing non-letter/non-digit characters in one O(n) index scan. */
+function trimEdgePunctuation(token: string): string {
+  let start = 0;
+  while (start < token.length) {
+    const cp = token.codePointAt(start);
+    if (cp === undefined || isWordCodePoint(cp)) break;
+    start += cp > 0xffff ? 2 : 1;
+  }
+  let end = token.length;
+  while (end > start) {
+    const unit = token.charCodeAt(end - 1);
+    const width =
+      unit >= 0xdc00 &&
+      unit <= 0xdfff &&
+      end - 2 >= start &&
+      token.charCodeAt(end - 2) >= 0xd800 &&
+      token.charCodeAt(end - 2) <= 0xdbff
+        ? 2
+        : 1;
+    const cp = token.codePointAt(end - width);
+    if (cp === undefined || isWordCodePoint(cp)) break;
+    end -= width;
+  }
+  return token.slice(start, end);
+}
+
 /**
- * The code a code-like query spells without its separators ("0901.11" → "090111"): a query of
- * only digits, `.`, `-` and spaces with at least one digit. Undefined for any other query.
+ * The code a code-like goods query spells without its separators ("0901.11" → "090111"),
+ * optionally ignoring a leading "hs" followed by space, "-", or ":" ("hs 0901.11" → "090111") when
+ * `stripHsPrefix` is true (HS and H0–H6 classifications only). Accepts only digits, `.`, `-`, and
+ * spaces with at least one digit. Undefined for any other query.
  */
-function codeFromCodeLikeQuery(query: string): string | undefined {
+function codeFromCodeLikeQuery(query: string, stripHsPrefix: boolean): string | undefined {
+  let start = 0;
+  if (stripHsPrefix && query.startsWith('hs')) {
+    let j = 2;
+    if (query.charCodeAt(j) === 0x20) j++;
+    if (query.charCodeAt(j) === 0x2d || query.charCodeAt(j) === 0x3a) j++;
+    if (query.charCodeAt(j) === 0x20) j++;
+    start = j;
+  }
   let hasDigit = false;
-  for (let i = 0; i < query.length; i++) {
+  for (let i = start; i < query.length; i++) {
     const unit = query.charCodeAt(i); // digits are 0x30-0x39; ".", "-" and " " 0x2e, 0x2d, 0x20
     if (unit >= 0x30 && unit <= 0x39) hasDigit = true;
     else if (unit !== 0x2e && unit !== 0x2d && unit !== 0x20) return;
   }
-  return hasDigit ? query.replaceAll('.', '').replaceAll('-', '').replaceAll(' ', '') : undefined;
+  if (!hasDigit) return;
+  const raw = start === 0 ? query : query.slice(start);
+  return raw.replaceAll('.', '').replaceAll('-', '').replaceAll(' ', '');
 }
 
 /**
@@ -231,30 +439,48 @@ function hasWholeWordMatch(text: string, needle: string, from: number): boolean 
 /**
  * Catalog entries whose code starts with the query or whose description contains it. Exact code,
  * code prefix, whole-word description match and other phrase matches rank ahead of all-term
- * description matches. Ties keep catalog order so offset pages walk one fixed order. Codes and
- * descriptions compare case-insensitively. A code-like goods query meets codes without its
- * separators, while descriptions still match it as typed.
+ * description matches. Ties keep catalog order so offset pages walk one fixed order. Codes compare
+ * case-insensitively after trimming edge punctuation; descriptions and queries compare after
+ * `foldCatalogText`. A code-like goods query meets codes without its separators (and without a
+ * leading `HS` prefix when `codeMode === 'hs'`), while descriptions still match the folded query
+ * as typed. Any-order term matching splits on whitespace and `/`, trims edge punctuation, drops
+ * empty terms, and also runs for a single word when edge punctuation was trimmed.
  */
 function rankCatalogMatches<T extends { id: string; text: string }>(
   entries: Iterable<T>,
   query: string,
-  goods = false,
+  codeMode: CatalogCodeMode = 'none',
 ): T[] {
-  const typed = query.toLowerCase();
-  const normalizedCode = goods ? codeFromCodeLikeQuery(typed) : undefined;
-  const code = normalizedCode ?? typed;
-  const words = normalizedCode === undefined ? typed.trim().split(/\s+/u) : [];
-  const terms = words.length > 1 ? [...new Set(words)] : [];
+  const typed = foldCatalogText(query);
+  if (typed === '') return [];
+  const trimmedTyped = trimEdgePunctuation(typed);
+  const normalizedCode =
+    codeMode !== 'none' && trimmedTyped !== ''
+      ? codeFromCodeLikeQuery(trimmedTyped, codeMode === 'hs')
+      : undefined;
+  const code = normalizedCode ?? trimmedTyped;
+  const rawParts = normalizedCode === undefined ? typed.split(CATALOG_TERM_SEPARATORS) : [];
+  const trimmedTerms: string[] = [];
+  let trimmedEdge = false;
+  for (const part of rawParts) {
+    const trimmed = trimEdgePunctuation(part);
+    if (trimmed !== part) trimmedEdge = true;
+    if (trimmed !== '') trimmedTerms.push(trimmed);
+  }
+  const terms =
+    trimmedTerms.length > 1 || (trimmedTerms.length === 1 && (trimmedEdge || rawParts.length > 1))
+      ? [...new Set(trimmedTerms)]
+      : [];
   const longestTerm = terms.reduce((length, term) => Math.max(length, term.length), 0);
   const tiers: [T[], T[], T[], T[], T[]] = [[], [], [], [], []];
   for (const entry of entries) {
     const id = entry.id.toLowerCase();
-    if (id === code) {
+    if (code !== '' && id === code) {
       tiers[0].push(entry);
-    } else if (id.startsWith(code)) {
+    } else if (code !== '' && id.startsWith(code)) {
       tiers[1].push(entry);
     } else {
-      const description = entry.text.toLowerCase();
+      const description = getFoldedCatalogText(entry);
       const at = description.indexOf(typed);
       if (at >= 0) tiers[hasWholeWordMatch(description, typed, at) ? 2 : 3].push(entry);
       else if (
@@ -373,41 +599,89 @@ export class ComtradeReferenceService {
   }
 
   /**
-   * Classify a code used as a reporter: reporter-valid, partner-only, or in neither catalog. A
-   * partner-only code names the reporter-valid code to query instead: its `PUBLISHED_UNDER`
-   * target, else the entry with the same ISO-3 identity, current before expired, then lowest code.
-   * ISO-2 does not qualify: it was reassigned between entities (BQ, CS). Annotates empty results
-   * only; never reject a request on it.
+   * Classify a code used as a reporter or partner: reporter-valid, partner-only, or in neither
+   * catalog. Suggests a reporter-valid counterpart when the code is partner-only, or when it is
+   * reporter-valid but not valid during any requested period (or expired when no period is given):
+   * `PUBLISHED_UNDER` first for partner-only codes, else the ISO-3 sibling valid in the
+   * chronologically latest requested period (ties: current before expired, then lowest code), or a
+   * current sibling when no period is given. When `role` is `'partner'`, suggested codes must also
+   * appear in `partnerAreas.json`. ISO-2 does not qualify: it was reassigned between entities
+   * (BQ, CS). Annotates empty results only; never reject a request on it.
    */
-  getReporterStatus(code: number): ReporterStatus {
+  getReporterStatus(
+    code: number,
+    periods?: readonly string[],
+    role: 'reporter' | 'partner' = 'reporter',
+  ): ReporterStatus {
     const entry = this.countriesByCode.get(code);
     if (!entry) return { referenceStatus: 'unknown' };
-    if (entry.validAsReporter) return { referenceStatus: 'reporter', name: entry.name };
-    const publishedUnder = this.publishedUnderTarget(entry);
-    if (publishedUnder) {
-      return {
-        referenceStatus: 'partner_only',
-        name: entry.name,
-        suggestedReporterCode: publishedUnder.id,
-        suggestionBasis: 'published_under',
-        suggestedReporterName: publishedUnder.name,
-      };
-    }
     const today = todayIso();
-    const [suggested] = Array.from(this.countriesByCode.values())
-      .filter(
-        (candidate) =>
-          candidate.validAsReporter && entry.iso3 !== undefined && candidate.iso3 === entry.iso3,
-      )
-      .sort((a, b) => Number(isExpired(a, today)) - Number(isExpired(b, today)) || a.id - b.id);
+    const sortedPeriods = (periods ?? [])
+      .map(periodBounds)
+      .filter((bounds): bounds is readonly [string, string] => bounds !== undefined)
+      .sort((a, b) => b[1].localeCompare(a[1]) || b[0].localeCompare(a[0]));
+    const hasPeriods = sortedPeriods.length > 0;
+    const referenceStatus = entry.validAsReporter ? 'reporter' : 'partner_only';
+
+    if (entry.validAsReporter) {
+      const valid = hasPeriods
+        ? sortedPeriods.some((bounds) => isValidInPeriod(entry, bounds))
+        : !isExpired(entry, today);
+      if (valid) return { referenceStatus: 'reporter', name: entry.name };
+    } else {
+      const publishedUnder = this.publishedUnderTarget(entry);
+      if (publishedUnder && (role !== 'partner' || this.partnerCodes.has(publishedUnder.id))) {
+        return {
+          referenceStatus: 'partner_only',
+          name: entry.name,
+          suggestedReporterCode: publishedUnder.id,
+          suggestionBasis: 'published_under',
+          suggestedReporterName: publishedUnder.name,
+        };
+      }
+    }
+
+    if (entry.iso3 === undefined) return { referenceStatus, name: entry.name };
+    const siblings = Array.from(this.countriesByCode.values()).filter(
+      (candidate) =>
+        candidate.id !== entry.id &&
+        candidate.validAsReporter &&
+        candidate.iso3 === entry.iso3 &&
+        (role !== 'partner' || this.partnerCodes.has(candidate.id)),
+    );
+
+    let suggested: CountryEntry | undefined;
+    if (hasPeriods) {
+      const ranked = siblings
+        .map((candidate) => ({
+          candidate,
+          latestPeriodIndex: sortedPeriods.findIndex((bounds) =>
+            isValidInPeriod(candidate, bounds),
+          ),
+        }))
+        .filter(({ latestPeriodIndex }) => latestPeriodIndex >= 0)
+        .sort(
+          (a, b) =>
+            a.latestPeriodIndex - b.latestPeriodIndex ||
+            Number(isExpired(a.candidate, today)) - Number(isExpired(b.candidate, today)) ||
+            a.candidate.id - b.candidate.id,
+        );
+      suggested = ranked[0]?.candidate;
+    } else {
+      [suggested] = siblings
+        .filter((candidate) => !isExpired(candidate, today))
+        .sort((a, b) => a.id - b.id);
+    }
+
     return suggested
       ? {
-          referenceStatus: 'partner_only',
+          referenceStatus,
           name: entry.name,
           suggestedReporterCode: suggested.id,
           suggestionBasis: 'iso3',
+          suggestedReporterName: suggested.name,
         }
-      : { referenceStatus: 'partner_only', name: entry.name };
+      : { referenceStatus, name: entry.name };
   }
 
   /** The indexed reporter-valid entry a `PUBLISHED_UNDER` row names for this one, if any. */
@@ -482,23 +756,48 @@ export class ComtradeReferenceService {
     return index;
   }
 
-  /** Tag discovery codes with their H0–H6 membership, or return the original rows on failure. */
+  /**
+   * Tag discovery codes with their H0–H6 membership, or return the original rows on failure.
+   * Optional `deadlineAt` caps the check to the caller's remaining wall-clock budget and degrades
+   * without throwing when time runs out; caller `signal` cancellation still propagates.
+   */
   async tagHsEditions<T extends { id: string }>(
     rows: T[],
     signal: AbortSignal,
+    deadlineAt?: number,
   ): Promise<{
     matches: (T & Pick<CommodityCode, 'editions'>)[];
     unavailableCatalogs: string[];
   }> {
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(HS_ENRICHMENT_TIMEOUT_MS)]);
-    const loads = await Promise.allSettled(
-      HS_EDITIONS.map((edition) => this.getCommodityCodes(edition, deadline)),
+    signal.throwIfAborted();
+    let timeoutMs = HS_ENRICHMENT_TIMEOUT_MS;
+    if (deadlineAt !== undefined) {
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 1) {
+        return { matches: rows, unavailableCatalogs: [...HS_EDITIONS] };
+      }
+      timeoutMs = Math.min(HS_ENRICHMENT_TIMEOUT_MS, remaining);
+    }
+    const budget = new AbortController();
+    const timer = setTimeout(
+      () => budget.abort(new DOMException('HS edition check timed out.', 'TimeoutError')),
+      timeoutMs,
     );
+    let loads: PromiseSettledResult<Map<string, CommodityCode>>[];
+    try {
+      const deadline = AbortSignal.any([signal, budget.signal]);
+      loads = await Promise.allSettled(
+        HS_EDITIONS.map((edition) => this.getCommodityCodes(edition, deadline)),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
     signal.throwIfAborted();
 
     for (const load of loads) {
       if (
         load.status === 'rejected' &&
+        !budget.signal.aborted &&
         ((load.reason instanceof Error && load.reason.name === 'AbortError') ||
           (load.reason instanceof McpError &&
             load.reason.code === JsonRpcErrorCode.RequestCancelled))
@@ -554,7 +853,8 @@ export class ComtradeReferenceService {
       aggrLevel === undefined || entry.aggrLevel === aggrLevel;
     if (classification === 'HS') return this.searchHsCodes(query).filter(atLevel);
     const codes = await this.getCommodityCodes(classification, signal);
-    return rankCatalogMatches(codes.values(), query, true).filter(atLevel);
+    const codeMode: CatalogCodeMode = HS_CLASSIFICATIONS.has(classification) ? 'hs' : 'goods';
+    return rankCatalogMatches(codes.values(), query, codeMode).filter(atLevel);
   }
 
   /** Lazily load quantity units within a ten-second deadline. Unknown codes remain absent; -1 explicitly means unavailable. */
@@ -686,14 +986,29 @@ export class ComtradeReferenceService {
     const q = normalizeCountryText(query);
     // Every name contains the empty string, so an empty key would match the whole catalog.
     if (q === '') return [];
+    const dottedCode = dottedInitialismCode(q);
+    const exactQuery = dottedCode ?? q;
+    const afterThe = dottedCode === undefined ? stripLeadingThe(q) : undefined;
+    const theExactQuery =
+      afterThe !== undefined && !afterThe.includes(' ') && !afterThe.includes('.')
+        ? afterThe
+        : undefined;
     // Bare ST is an ISO-2 query with its original name and note substring matches.
-    const nameQuery = q === 'st' ? '' : foldCountryName(q);
+    const nameQuery = dottedCode ?? (q === 'st' ? '' : foldCountryName(q));
     const direct = new Map<CountryEntry, CountryMatchTier>();
     for (const entry of this.countriesByCode.values()) {
-      const tier = countryMatchTier(entry, q, nameQuery);
+      const tier = countryMatchTier(
+        entry,
+        exactQuery,
+        nameQuery,
+        dottedCode !== undefined,
+        theExactQuery,
+      );
       if (tier !== undefined) direct.set(entry, tier);
     }
-    const aliasCode = COUNTRY_ALIASES.get(q);
+    const aliasCode =
+      COUNTRY_ALIASES.get(exactQuery) ??
+      (nameQuery !== '' ? COUNTRY_ALIASES.get(nameQuery) : undefined);
     const aliasTarget = aliasCode === undefined ? undefined : this.countriesByCode.get(aliasCode);
     if (aliasTarget && ![...direct.values()].includes(0)) direct.set(aliasTarget, 0);
     const { tiers, standsInFor } = this.withPulledInEntries(direct);
@@ -752,7 +1067,7 @@ export class ComtradeReferenceService {
    * hyphenated code ("0901.11") compares without its separators.
    */
   searchHsCodes(query: string): HsCode[] {
-    return rankCatalogMatches(this.hsByCode.values(), query, true);
+    return rankCatalogMatches(this.hsByCode.values(), query, 'hs');
   }
 
   /** Search EBOPS categories by keyword or code, ranked by `rankCatalogMatches`; codes keep dots. */

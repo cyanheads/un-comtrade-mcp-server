@@ -1,0 +1,38 @@
+{
+  "elapsedTime": "0.08 secs",
+  "count": 1,
+  "data": [
+    {
+      "reporterCode": 414,
+      "period": 1996,
+      "typeCode": "C",
+      "freqCode": "A",
+      "datasetCode": 20414199601122100,
+      "notes": [
+        {
+          "datasetCode": 20414199601122100,
+          "typeCode": "C",
+          "freqCode": "A",
+          "period": 1996,
+          "reporterCode": 414,
+          "reporterDescription": "Kuwait",
+          "currency": "KWD",
+          "importConvFactor": "3.3399",
+          "exportConvFactor": "3.3399",
+          "tradeSystem": "Special",
+          "classificationCode": "S3",
+          "importValuation": "CIF",
+          "exportValuation": "FOB",
+          "importPartnerCountry": "Origin",
+          "exportPartnerCountry": "Last Known Destination",
+          "importPartner2Country": "N/A",
+          "exportPartner2Country": "N/A",
+          "publicationNote": "N/A",
+          "publicationDate": "2003-03-12T00:00:00",
+          "publicationDateShort": "2003-03-12"
+        }
+      ]
+    }
+  ],
+  "error": ""
+}

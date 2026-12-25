@@ -704,6 +704,7 @@ export class ComtradeDataService {
         ...(netWgt != null && { netWgt }),
         ...(grossWgt != null && { grossWgt }),
         ...(row.isReported != null && { isReported: row.isReported }),
+        ...(row.isAggregate != null && { isAggregate: row.isAggregate }),
         ...(aggrLevel != null && { aggrLevel }),
       };
     });

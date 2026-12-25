@@ -131,7 +131,20 @@ export function tradePage<T extends TradeRow>(
   };
 }
 
-/** Render one record per named-field table row. Populated cells are JSON literals. */
+function formatLiteral(value: string | number | boolean): string {
+  const literal = JSON.stringify(value)
+    .replaceAll('|', '\\u007c')
+    .replaceAll('`', '\\u0060')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029');
+  return `\`${literal}\``;
+}
+
+/**
+ * Render one record per named-field table row. Populated cells are JSON literals; when a page
+ * has multiple rows with both invariant and varying fields, invariant fields are hoisted above
+ * the table in schema field order.
+ */
 export function formatTradePage(
   title: string,
   result: {
@@ -160,18 +173,31 @@ export function formatTradePage(
     const present = new Set(
       result.records.flatMap((row) => Object.keys(row).filter((field) => row[field] !== undefined)),
     );
-    const columns = fields.filter((field) => present.has(field));
+    const presentFields = fields.filter((field) => present.has(field));
+    const first = result.records[0];
+    const shared: [string, string | number | boolean][] = [];
+    const varying: string[] = [];
+    if (first !== undefined && result.records.length >= 2) {
+      for (const field of presentFields) {
+        const value = first[field];
+        if (value !== undefined && result.records.every((row) => row[field] === value)) {
+          shared.push([field, value]);
+        } else {
+          varying.push(field);
+        }
+      }
+    }
+    const hoist = shared.length > 0 && varying.length > 0;
+    const columns = hoist ? varying : presentFields;
+    if (hoist) {
+      const entries = shared.map(([field, value]) => `${field} ${formatLiteral(value)}`);
+      lines.push('', `**Same on every row:** ${entries.join(', ')}`);
+    }
     lines.push('', `| ${columns.join(' | ')} |`, `| ${columns.map(() => '---').join(' | ')} |`);
     for (const row of result.records) {
       const cells = columns.map((field) => {
         const value = row[field];
-        if (value === undefined) return '';
-        const literal = JSON.stringify(value)
-          .replaceAll('|', '\\u007c')
-          .replaceAll('`', '\\u0060')
-          .replaceAll('\u2028', '\\u2028')
-          .replaceAll('\u2029', '\\u2029');
-        return `\`${literal}\``;
+        return value === undefined ? '' : formatLiteral(value);
       });
       lines.push(`| ${cells.join(' | ')} |`);
     }

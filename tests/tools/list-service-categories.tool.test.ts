@@ -454,11 +454,153 @@ describe('listServiceCategoriesTool', () => {
       description: expect.stringContaining('"3.1"'),
     });
     expect(schema.required ?? []).not.toContain('query');
+    expect(schema.properties?.parent_code).toStrictEqual({
+      type: 'string',
+      description: expect.stringContaining('"200"'),
+    });
+    expect(schema.required ?? []).not.toContain('parent_code');
     const { description } = listServiceCategoriesTool.output.shape.categories;
     expect(description).not.toContain('in catalog order');
     expect(description).toContain(
       'ranked exact code, code prefix, whole-word phrase, other contiguous phrase, then descriptions containing every query term in any order',
     );
+  });
+
+  it('characterizes empty parent_code as unfiltered', async () => {
+    const omitted = listing(await runToolContract(listServiceCategoriesTool, {}));
+    const empty = await runToolContract(listServiceCategoriesTool, { parent_code: '' });
+    expect(listing(empty)).toStrictEqual(omitted);
+    expect(empty.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each([
+    [' 3 ', ['3.1', '3.2']],
+    [' 200 ', ['3', '4', '7', '205', '260']],
+    [' total ', ['3', '4', '7']],
+    [' 3a.3 ', ['3a.3.1']],
+    [' s', ['SG']],
+  ] as const)(
+    'trims parent_code %j to match its trimmed equivalent on both surfaces',
+    async (parent_code, expectedIds) => {
+      const padded = await runToolContract(listServiceCategoriesTool, { parent_code });
+      const trimmed = await runToolContract(listServiceCategoriesTool, {
+        parent_code: parent_code.trim(),
+      });
+      expect(listing(padded)).toStrictEqual(listing(trimmed));
+      expect(listing(padded).categories.map((c) => c.id)).toEqual(expectedIds);
+      for (const id of expectedIds) {
+        expect(contentText(padded)).toContain(`**${id}** —`);
+      }
+    },
+  );
+
+  it('treats whitespace-only parent_code as omitted without a notice', async () => {
+    const omitted = listing(await runToolContract(listServiceCategoriesTool, {}));
+    for (const parent_code of ['  ', '\t\n', ' ']) {
+      const result = await runToolContract(listServiceCategoriesTool, { parent_code });
+      expect(result.isError).not.toBe(true);
+      expect(listing(result)).toStrictEqual(omitted);
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    }
+  });
+
+  it('echoes the trimmed parent_code in the no-match notice and log', async () => {
+    const ctx = createMockContext();
+    const parsed = listServiceCategoriesTool.input.parse({ parent_code: ' ZZZ ' });
+    expect(parsed.parent_code).toBe('ZZZ');
+    await listServiceCategoriesTool.handler(parsed, ctx);
+    expect(getEnrichment(ctx).notice).toBe(
+      'No EBOPS service categories matched under parent "ZZZ". Try a different keyword or remove the parent_code filter.',
+    );
+    expect((ctx.log as MockContextLogger).calls).toContainEqual(
+      expect.objectContaining({
+        msg: 'comtrade_list_service_categories',
+        data: expect.objectContaining({ parent_code: 'ZZZ' }),
+      }),
+    );
+    const contracted = await runToolContract(listServiceCategoriesTool, { parent_code: ' ZZZ ' });
+    expect(listing(contracted)).toMatchObject({ categories: [], totalMatches: 0 });
+    expect(contentText(contracted)).toContain('under parent "ZZZ"');
+  });
+
+  it.each([
+    ['travel, business', ['4.1']],
+    ['maintenance & repair', ['SB']],
+    ['maintenance&repair', ['SB']],
+    ['postal/courier', ['3a.3.1']],
+    ['audio‑visual', ['C.1']],
+    ['goods for processing abroad - goods sent', ['Saz']],
+  ] as const)(
+    'folds punctuation, dashes, slashes, and & in service query %s on both surfaces',
+    async (query, expectedIds) => {
+      seedReferenceService([
+        ...EB_ROWS,
+        { id: '4.1', text: '4.1 Business travel', parent: '4' },
+        { id: 'SB', text: 'Maintenance and repair services n.i.e.', parent: 'S' },
+        { id: 'C.1', text: 'C.1 Audio-visual transactions', parent: 'TOTAL' },
+        { id: 'Saz', text: 'Goods for processing abroad — Goods sent (credits)', parent: 'SA' },
+      ]);
+      const result = await runToolContract(listServiceCategoriesTool, { query });
+      expect(listing(result).categories.map((c) => c.id)).toEqual(expectedIds);
+      for (const id of expectedIds) {
+        expect(contentText(result)).toContain(`**${id}** —`);
+      }
+    },
+  );
+
+  it('does not strip HS prefix in EBOPS and returns 0 for punctuation-only or combining-mark queries', async () => {
+    seedReferenceService([
+      ...EB_ROWS,
+      { id: '0901', text: '0901 Hypothetical EB code', parent: 'TOTAL' },
+    ]);
+    for (const query of ['HS 0901', ',,,', '///', '́']) {
+      const result = await runToolContract(listServiceCategoriesTool, { query });
+      expect(listing(result)).toMatchObject({ categories: [], totalMatches: 0 });
+      expect(contentText(result)).toContain('No EBOPS service categories matched');
+    }
+  });
+
+  it('trims edge punctuation on EB codes while keeping inner dots, and does not explode single-letter & initialisms', async () => {
+    seedReferenceService([
+      ...EB_ROWS,
+      { id: 'SA', text: 'Manufacturing services on physical inputs owned by others', parent: 'S' },
+      { id: 'SB', text: 'Maintenance and repair services n.i.e.', parent: 'S' },
+      { id: 'SC', text: 'Transport', parent: 'S' },
+      { id: '310', text: 'Compensation of employees', parent: '900' },
+      { id: '227', text: '1.7 Other transport of which: Inland waterway transport', parent: '205' },
+      {
+        id: '6.1.1.b',
+        text: '6.1.1.b Gross life insurance claims receivable and payable',
+        parent: '6',
+      },
+      {
+        id: '10.1.1.2',
+        text: '10.1.1.2 Sale of proprietary rights arising from research and development',
+        parent: '10.1.1',
+      },
+    ]);
+
+    for (const [query, expectedTop] of [
+      ['SA,', 'SA'],
+      ['(SA)', 'SA'],
+      ['“SC”', 'SC'],
+      ['3,', '3'],
+      ['3.1,', '3.1'],
+    ] as const) {
+      const result = await runToolContract(listServiceCategoriesTool, { query });
+      expect(listing(result).categories[0]?.id, query).toBe(expectedTop);
+      expect(contentText(result), query).toContain(`**${expectedTop}** —`);
+    }
+
+    for (const initialism of ['R&D', 'R & D', 'M&A', 'B&B', 'S&P', 'A & B']) {
+      const result = await runToolContract(listServiceCategoriesTool, { query: initialism });
+      expect(listing(result), initialism).toMatchObject({ categories: [], totalMatches: 0 });
+    }
+    expect(
+      listing(
+        await runToolContract(listServiceCategoriesTool, { query: 'maintenance & repair' }),
+      ).categories.map((c) => c.id),
+    ).toEqual(['SB']);
   });
 
   it('formats output with category IDs, descriptions, parents, schemes, and paging', () => {

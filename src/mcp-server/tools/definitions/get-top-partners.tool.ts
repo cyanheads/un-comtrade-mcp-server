@@ -15,15 +15,28 @@ import {
   SINGLE_GOODS_CODE_SHAPE_MESSAGE,
   singleGoodsCodeMatchesClassification,
 } from '@/mcp-server/tools/comtrade-input.js';
-import { partnerOnlyReporterNotice } from '@/mcp-server/tools/reporter-notice.js';
+import { diagnoseHsEditionMismatches } from '@/mcp-server/tools/hs-edition-notice.js';
+import { reporterCounterpartNotice } from '@/mcp-server/tools/reporter-notice.js';
 import { sumUsd, tradeNumberFormat } from '@/mcp-server/tools/trade-values.js';
-import { getComtradeDataService } from '@/services/comtrade-data/comtrade-data-service.js';
+import {
+  getComtradeDataService,
+  TRADE_DATA_DEADLINE_MS,
+} from '@/services/comtrade-data/comtrade-data-service.js';
 import { getComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import { singlePeriodFailure } from './commodity-ranking.js';
 
 interface PartnerIdentity {
   partnerCode: number;
   partnerDesc: string;
+}
+
+function uniformClassificationCode(
+  records: readonly { classificationCode?: string }[],
+): string | undefined {
+  if (records.length === 0) return undefined;
+  const first = records[0]?.classificationCode?.trim();
+  if (!first) return undefined;
+  return records.every((row) => row.classificationCode?.trim() === first) ? first : undefined;
 }
 
 export const getTopPartnersTool = tool('comtrade_get_top_partners', {
@@ -168,6 +181,12 @@ export const getTopPartnersTool = tool('comtrade_get_top_partners', {
     flowCode: z.string().describe('Flow direction queried.'),
     cmdCode: z.string().describe('Commodity code queried (TOTAL when omitted).'),
     classification: z.string().describe('Goods classification the commodity code was read in.'),
+    classificationCode: z
+      .string()
+      .optional()
+      .describe(
+        'Actual classification edition returned across all retrieved records, when uniform.',
+      ),
     totalPartners: z
       .number()
       .describe('Partners retrieved before the limit, excluding the World (0) aggregate.'),
@@ -196,6 +215,8 @@ export const getTopPartnersTool = tool('comtrade_get_top_partners', {
     });
 
     const cmdCode = input.cmd_code || 'TOTAL';
+    const freqCode = periodFrequency(input.period);
+    const deadlineAt = Date.now() + TRADE_DATA_DEADLINE_MS;
 
     const result = await getComtradeDataService()
       .fetchTradeData(
@@ -205,10 +226,11 @@ export const getTopPartnersTool = tool('comtrade_get_top_partners', {
           period: input.period,
           cmdCode,
           classificationCode: input.classification,
-          freqCode: periodFrequency(input.period),
+          freqCode,
           // No partnerCode filter — get all partners for ranking
         },
         ctx.signal,
+        deadlineAt,
       )
       .catch((error: unknown) => {
         throw singlePeriodFailure(error);
@@ -219,11 +241,26 @@ export const getTopPartnersTool = tool('comtrade_get_top_partners', {
       : undefined;
 
     if (result.records.length === 0) {
-      const status = getComtradeReferenceService().getReporterStatus(input.reporter_code);
-      const partnerOnly = partnerOnlyReporterNotice(input.reporter_code, status);
+      const periods = [input.period];
+      const status = getComtradeReferenceService().getReporterStatus(input.reporter_code, periods);
+      const counterpart = reporterCounterpartNotice(input.reporter_code, status, 'C', periods);
       if (!result.truncated) {
+        const editionDiagnosis = await diagnoseHsEditionMismatches({
+          classification: input.classification,
+          deadlineAt,
+          freqCode,
+          missingSlices: [
+            { reporterCode: input.reporter_code, period: input.period, cmdCodes: [cmdCode] },
+          ],
+          records: [],
+          signal: ctx.signal,
+        });
+        const nextParts = [...(counterpart ? [counterpart] : []), ...editionDiagnosis.sentences];
+        if (nextParts.length === 0) {
+          nextParts.push('Use comtrade_get_data_availability to verify data exists.');
+        }
         ctx.enrich.notice(
-          `No partner data found for reporter ${input.reporter_code}, flow=${input.flow_code}, period=${input.period}. ${partnerOnly ?? 'Use comtrade_get_data_availability to verify data exists.'}`,
+          `No partner data found for reporter ${input.reporter_code}, flow=${input.flow_code}, period=${input.period}. ${nextParts.join(' ')}`,
         );
       }
       return {
@@ -241,6 +278,7 @@ export const getTopPartnersTool = tool('comtrade_get_top_partners', {
       };
     }
 
+    const classificationCode = uniformClassificationCode(result.records);
     const reporterDesc = result.records[0]?.reporterDesc ?? String(input.reporter_code);
 
     const ranked: (PartnerIdentity & { primaryValue: number })[] = [];
@@ -277,6 +315,7 @@ export const getTopPartnersTool = tool('comtrade_get_top_partners', {
       flowCode: input.flow_code,
       cmdCode,
       classification: input.classification,
+      ...(classificationCode !== undefined && { classificationCode }),
       totalPartners,
       ...(totalValueUsd > 0 && { totalValueUsd }),
       truncated: result.truncated,
@@ -294,6 +333,9 @@ export const getTopPartnersTool = tool('comtrade_get_top_partners', {
           ? ` | **Total Value:** $${tradeNumberFormat.format(result.totalValueUsd)} USD`
           : ''),
     ];
+    if (result.classificationCode) {
+      lines.push(`**Classification edition:** ${result.classificationCode}`);
+    }
     lines.push(`**Upstream truncated:** ${result.truncated}`);
     if (result.coverageNotice) lines.push(`> ${result.coverageNotice}`);
     for (const p of result.partners) {

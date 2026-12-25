@@ -3,6 +3,7 @@
  * @module tests/tools/lookup-countries.tool.test
  */
 
+import type { z } from '@cyanheads/mcp-ts-core';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { lookupCountriesTool } from '@/mcp-server/tools/definitions/lookup-countries.tool.js';
@@ -91,7 +92,9 @@ describe('lookupCountriesTool', () => {
     const empty = await runToolContract(lookupCountriesTool, { query: 'Zzyzxland' });
     expect(empty.structuredContent).toMatchObject({ matches: [], totalMatches: 0 });
     expect(JSON.stringify(empty.content)).toContain('Zzyzxland');
-    const invalid = await runToolContract(lookupCountriesTool, { query: false });
+    const invalid = await runToolContract(lookupCountriesTool, {
+      query: false,
+    } as unknown as z.input<typeof lookupCountriesTool.input>);
     expect(invalid.isError).toBe(true);
     expect(JSON.stringify(invalid.content)).toContain('query');
   });
@@ -116,7 +119,7 @@ describe('lookupCountriesTool', () => {
     ['European Union', 'partner', 97, true],
     ['World', 'reporter', 0, false],
     ['European Union', 'partner', 97, false],
-  ])(
+  ] as const)(
     'explains a role mismatch for %s as %s (%i, groups=%s)',
     async (query, role, id, include_groups) => {
       const out = await runToolContract(lookupCountriesTool, { query, role, include_groups });
@@ -369,7 +372,7 @@ describe('lookupCountriesTool', () => {
       totalMatches: 1,
     };
     const blocks = lookupCountriesTool.format!(output);
-    expect(blocks[0].type).toBe('text');
+    expect(blocks[0]?.type).toBe('text');
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('840');
     expect(text).toContain('USA');
@@ -446,5 +449,114 @@ describe('lookupCountriesTool', () => {
     const text = JSON.stringify(result.content);
     expect(text.indexOf('(code: 826)')).toBeGreaterThan(-1);
     expect(text.indexOf('(code: 826)')).toBeLessThan(text.indexOf('(code: 804)'));
+  });
+
+  it.each([
+    ['Bosnia and Herzegovina', 70, 'Bosnia Herzegovina'],
+    ['Trinidad & Tobago', 780, 'Trinidad and Tobago'],
+    ['Trinidad&Tobago', 780, 'Trinidad and Tobago'],
+    ['The Netherlands', 528, 'Netherlands'],
+    ['The Gambia', 270, 'Gambia'],
+    ['Guinea Bissau', 624, 'Guinea-Bissau'],
+    ['Guinea‑Bissau', 624, 'Guinea-Bissau'],
+    ['Viet-Nam', 704, 'Viet Nam'],
+    ['Cote d Ivoire', 384, "Côte d'Ivoire"],
+    ['U.S.A.', 842, 'USA'],
+    ['St. Kitts & Nevis', 659, 'Saint Kitts and Nevis'],
+    ['U.K.', 826, 'United Kingdom'],
+    ['The UK', 826, 'United Kingdom'],
+    ['South-Korea', 410, 'Rep. of Korea'],
+  ] as const)(
+    'resolves %s to %i (%s) on both surfaces without altering display spelling',
+    async (query, expectedId, expectedName) => {
+      const svc = seedReferenceService();
+      // @ts-expect-error — accessing private map for test seeding
+      svc.countriesByCode = new Map(
+        (
+          [
+            [70, 'Bosnia Herzegovina', 'BIH', 'BA'],
+            [270, 'Gambia', 'GMB', 'GM'],
+            [384, "Côte d'Ivoire", 'CIV', 'CI'],
+            [410, 'Rep. of Korea', 'KOR', 'KR'],
+            [528, 'Netherlands', 'NLD', 'NL'],
+            [624, 'Guinea-Bissau', 'GNB', 'GW'],
+            [659, 'Saint Kitts and Nevis', 'KNA', 'KN'],
+            [704, 'Viet Nam', 'VNM', 'VN'],
+            [780, 'Trinidad and Tobago', 'TTO', 'TT'],
+            [804, 'Ukraine', 'UKR', 'UA'],
+            [826, 'United Kingdom', 'GBR', 'GB'],
+            [842, 'USA', 'USA', 'US'],
+          ] as const
+        ).map(([id, name, iso3, iso2]) => [
+          id,
+          { id, name, iso3, iso2, validAsReporter: true, isGroup: false },
+        ]),
+      );
+      const result = await runToolContract(lookupCountriesTool, { query });
+      const { matches } = result.structuredContent as {
+        matches: { id: number; name: string }[];
+      };
+      expect(matches[0]).toMatchObject({ id: expectedId, name: expectedName });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain(`**${expectedName}** (code: ${expectedId})`);
+    },
+  );
+
+  it('resolves dotted 2-letter and 3-letter ISO codes at rank 1 without substring noise and leaves non-ISO dotted abbreviations empty', async () => {
+    const svc = seedReferenceService();
+    // @ts-expect-error — accessing private map for test seeding
+    svc.countriesByCode = new Map(
+      (
+        [
+          [4, 'Afghanistan', 'AFG', 'AF'],
+          [20, 'Andorra', 'AND', 'AD'],
+          [36, 'Australia', 'AUS', 'AU'],
+          [40, 'Austria', 'AUT', 'AT'],
+          [50, 'Bangladesh', 'BGD', 'BD'],
+          [132, 'Cabo Verde', 'CPV', 'CV'],
+          [156, 'China', 'CHN', 'CN'],
+          [251, 'France', 'FRA', 'FR'],
+          [276, 'Germany', 'DEU', 'DE'],
+          [662, 'Saint Lucia', 'LCA', 'LC'],
+          [678, 'Sao Tome and Principe', 'STP', 'ST'],
+          [757, 'Switzerland', 'CHE', 'CH'],
+          [826, 'United Kingdom', 'GBR', 'GB'],
+          [842, 'USA', 'USA', 'US'],
+        ] as const
+      ).map(([id, name, iso3, iso2]) => [
+        id,
+        { id, name, iso3, iso2, validAsReporter: true, isGroup: false },
+      ]),
+    );
+
+    for (const [query, expectedIds] of [
+      ['U.S.', [842]],
+      ['U.S', [842]],
+      ['The U.S.', [842]],
+      ['D.E.', [276]],
+      ['D.E', [276]],
+      ['S.T.', [678]],
+      ['S.T', [678]],
+      ['A.N.D.', [20]],
+      ['A.N.D', [20]],
+      ['G.B.', [826]],
+      ['F.R.', [251]],
+      ['C.N.', [156]],
+      ['C.H.', [757]],
+      ['U.K.', [826]],
+      ['U.S.A.', [842]],
+    ] as const) {
+      const result = await runToolContract(lookupCountriesTool, { query });
+      const { matches } = result.structuredContent as { matches: { id: number }[] };
+      expect(
+        matches.map((m) => m.id),
+        query,
+      ).toEqual(expectedIds);
+    }
+
+    for (const nonIso of ['X.Y.', 'Q.Z.', 'E.N.', 'I.A.', 'A.N.']) {
+      const result = await runToolContract(lookupCountriesTool, { query: nonIso });
+      expect(result.structuredContent, nonIso).toMatchObject({ matches: [], totalMatches: 0 });
+    }
   });
 });

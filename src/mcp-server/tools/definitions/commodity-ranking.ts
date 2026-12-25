@@ -72,6 +72,7 @@ export async function retrieveCommodityRanking(
   let denominatorValueUsd: number | undefined;
   let classificationCode: string | undefined;
   let coverageNotice = '';
+  let incompleteReason: string | undefined;
   const matchesDimensions = (row: TradeFlowRecord) =>
     row.reporterCode === params.reporterCode &&
     row.partnerCode === params.partnerCode &&
@@ -132,8 +133,7 @@ export async function retrieveCommodityRanking(
         !/^H[0-6]$/.test(edition) ||
         matching.length !== 1
       ) {
-        coverageNotice =
-          'Matching TOTAL did not identify one complete HS edition; available categories have no ranks or shares.';
+        incompleteReason = 'Matching TOTAL did not identify one complete HS edition';
       } else {
         classificationCode = edition;
         if (!parentCode) denominatorValueUsd = matching[0]?.primaryValue;
@@ -183,15 +183,16 @@ export async function retrieveCommodityRanking(
           .map((entry) => entry.id);
         if (codes.length === 0 && (!parentCode || catalog.size === 0)) {
           codes = undefined;
-          coverageNotice =
-            'The matching HS reference has no codes at the requested level; available categories have no ranks or shares.';
+          incompleteReason =
+            catalog.size === 0
+              ? `The ${edition} HS reference catalog returned no codes`
+              : 'The matching HS reference has no codes at the requested level';
         }
       }
     } catch (error) {
       recover(error);
       if (parentCode) throw error;
-      coverageNotice =
-        'TOTAL or the matching HS reference is unavailable; available categories have no ranks or shares.';
+      incompleteReason = 'TOTAL or the matching HS reference is unavailable';
     }
     if (codes) {
       const fetchCodes = async (chunk: string[]): Promise<void> => {
@@ -226,15 +227,15 @@ export async function retrieveCommodityRanking(
         await fetchCodes(codes.slice(offset, offset + CODES_PER_REQUEST));
       }
       coverageComplete = missingCodes.size === 0;
-      coverageNotice = coverageComplete
-        ? parentCode
+      if (coverageComplete) {
+        coverageNotice = parentCode
           ? codes.length === 0
             ? `The ${classificationCode} catalog has no level-${level} descendants for parent ${parentCode}.`
             : `All level-${level} descendants of parent ${parentCode} in ${classificationCode} were queried; absent codes have no returned data.`
-          : 'All codes in the matching HS edition were queried; absent codes have no returned data.'
-        : 'Some code queries failed, remained capped, or did not fit the time budget; available categories have no ranks or shares.';
-      if (parentCode && denominatorValueUsd == null) {
-        coverageNotice += ` Matching parent ${parentCode} has no unambiguous reported value; shares are unavailable.`;
+          : 'All codes in the matching HS edition were queried; absent codes have no returned data.';
+      } else {
+        incompleteReason =
+          'Some code queries failed, remained capped, or did not fit the time budget';
       }
     } else if (!parentCode) {
       const fallback = await svc.fetchTradeData(
@@ -243,6 +244,15 @@ export async function retrieveCommodityRanking(
         deadlineAt,
       );
       preserve(fallback.records);
+    }
+    if (!coverageComplete && incompleteReason) {
+      coverageNotice =
+        records.size === 0
+          ? `${incompleteReason}; no ${parentCode ? `level-${level} descendants of parent ${parentCode}` : 'matching categories'} were retrieved, so empty trade cannot be established.`
+          : `${incompleteReason}; available categories have no ranks or shares.`;
+    }
+    if (codes && parentCode && denominatorValueUsd == null) {
+      coverageNotice += ` Matching parent ${parentCode} has no unambiguous reported value; shares are unavailable.`;
     }
   } finally {
     clearTimeout(timer);

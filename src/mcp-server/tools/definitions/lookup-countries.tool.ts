@@ -22,7 +22,7 @@ export const lookupCountriesTool = tool('comtrade_lookup_countries', {
         'Enter a country or area name or an ISO alpha-2/alpha-3 code, e.g. "Germany" or "DEU".',
       )
       .describe(
-        'Country or area to find by name, name fragment, official or common name, or ISO alpha-2/alpha-3 code. Case, accents and surrounding spaces are ignored. Name matching treats St and St. as Saint and accepts straight or curly apostrophes. Examples: "Germany", "DEU", "DE", "south korea", "Turkiye", "St. Lucia".',
+        'Country or area to find by name, name fragment, official or common name, or ISO alpha-2/alpha-3 code. Case, accents, and surrounding spaces are ignored. Name matching also treats St/St. as Saint, reads & as and, and ignores punctuation (hyphens, periods, apostrophes) and the words "and" and "the", so spellings like "Bosnia and Herzegovina", "Trinidad & Tobago", "The Netherlands", "Guinea Bissau", and "U.S.A." match. Examples: "Germany", "DEU", "DE", "south korea", "Turkiye", "St. Lucia".',
       ),
     role: z
       .enum(['reporter', 'partner', 'any'])

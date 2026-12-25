@@ -69,6 +69,7 @@ const bodies = new Map<string, unknown>([
     {
       results: [
         reporterRow(842, 'USA', 'US', 'USA', '1981-01-01'),
+        reporterRow(841, 'USA and Puerto Rico (...1980)', 'US', 'USA', '1900-01-01', '1980-12-31'),
         reporterRow(36, 'Australia', 'AU', 'AUS', '1900-01-01'),
         reporterRow(276, 'Germany', 'DE', 'DEU', '1991-01-01'),
         reporterRow(280, 'Fed. Rep. of Germany (...1990)', 'DE', 'DEU', '1900-01-01', '1990-12-31'),
@@ -293,8 +294,8 @@ describe('ComtradeReferenceService', () => {
       expect(result.structuredContent).toMatchObject({
         matches: [
           { id: 842, name: 'USA', iso2: 'US', validAsReporter: true },
+          { id: 841, name: 'USA and Puerto Rico (...1980)', iso2: 'US', validAsReporter: true },
           { id: 840, name: 'United States of America', iso2: 'US', validAsReporter: false },
-          { id: 841, name: 'USA and Puerto Rico (...1980)', iso2: 'US', validAsReporter: false },
           ...(query === 'US' ? [{ id: 36 }] : []),
         ],
       });
@@ -318,9 +319,9 @@ describe('ComtradeReferenceService', () => {
         ]),
       });
       expect(
-        countriesResource
-          .handler({}, createMockContext())
-          .countries.find((entry) => entry.id === 840)?.iso2,
+        (await countriesResource.handler({}, createMockContext())).countries.find(
+          (entry) => entry.id === 840,
+        )?.iso2,
       ).toBe('US');
     },
   );
@@ -405,7 +406,7 @@ describe('ComtradeReferenceService', () => {
         [1, '1'],
         [3, '112'],
         [5, '11211'],
-      ]) {
+      ] as const) {
         const result = await runToolContract(searchCommoditiesTool, {
           classification,
           query: '1',
@@ -573,7 +574,7 @@ describe('ComtradeReferenceService', () => {
       fetchMock.mockResolvedValueOnce(Response.json({ results: [] }));
       expect((await load()).size).toBe(0);
       if (kind === 'commodity') {
-        expect((await load()).has('8524')).toBe(true);
+        expect((await ref.getCommodityCodes('H0')).has('8524')).toBe(true);
         expect(fetchMock).toHaveBeenCalledTimes(3);
       } else {
         expect((await load()).size).toBe(0);
@@ -708,7 +709,7 @@ describe('ComtradeReferenceService', () => {
       totalMatches: 1,
     });
     expect(JSON.stringify(unfiltered.content)).toContain('aggrLevel: 0 (Total)');
-    for (const aggr_level of [2, 4, 6]) {
+    for (const aggr_level of [2, 4, 6] as const) {
       const filtered = await runToolContract(searchCommoditiesTool, { query: 'total', aggr_level });
       expect(filtered.structuredContent).toMatchObject({ matches: [], totalMatches: 0 });
     }
@@ -830,6 +831,7 @@ describe('ComtradeReferenceService', () => {
         name: 'Metropolitan France',
         suggestedReporterCode: 251,
         suggestionBasis: 'iso3',
+        suggestedReporterName: 'France',
       },
     ],
     [
@@ -839,6 +841,7 @@ describe('ComtradeReferenceService', () => {
         name: 'Norway, excluding Svalbard and Jan Mayen',
         suggestedReporterCode: 579,
         suggestionBasis: 'iso3',
+        suggestedReporterName: 'Norway',
       },
     ],
     [
@@ -848,6 +851,7 @@ describe('ComtradeReferenceService', () => {
         name: 'Switzerland',
         suggestedReporterCode: 757,
         suggestionBasis: 'iso3',
+        suggestedReporterName: 'Switzerland',
       },
     ],
     [
@@ -857,42 +861,36 @@ describe('ComtradeReferenceService', () => {
         name: 'United States of America',
         suggestedReporterCode: 842,
         suggestionBasis: 'iso3',
+        suggestedReporterName: 'USA',
       },
     ],
     [0, { referenceStatus: 'partner_only', name: 'World' }],
     // ISO-2 BQ also names reporter 535 Bonaire (BES); only ISO-3 identity qualifies.
     [80, { referenceStatus: 'partner_only', name: 'Br. Antarctic Terr.' }],
     [276, { referenceStatus: 'reporter', name: 'Germany' }],
-    [280, { referenceStatus: 'reporter', name: 'Fed. Rep. of Germany (...1990)' }],
+    [200, { referenceStatus: 'reporter', name: 'Czechoslovakia (...1992)' }],
+    [
+      280,
+      {
+        referenceStatus: 'reporter',
+        name: 'Fed. Rep. of Germany (...1990)',
+        suggestedReporterCode: 276,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Germany',
+      },
+    ],
     [999, { referenceStatus: 'unknown' }],
   ] as const)('reports reference status for code %i', (code, status) => {
     expect(ref.getReporterStatus(code)).toStrictEqual(status);
   });
 
   it('suggests the current reporter before an expired one and keeps USA ranking', async () => {
-    const reporters = (bodies.get('Reporters.json') as { results: unknown[] }).results;
-    stubFetch({
-      'Reporters.json': {
-        results: [
-          ...reporters,
-          reporterRow(
-            841,
-            'USA and Puerto Rico (...1980)',
-            'US',
-            'USA',
-            '1900-01-01',
-            '1980-12-31',
-          ),
-        ],
-      },
-    });
-    const fresh = initComtradeReferenceService(config, storage);
-    await fresh.initialize();
-    expect(fresh.getReporterStatus(840)).toStrictEqual({
+    expect(ref.getReporterStatus(840)).toStrictEqual({
       referenceStatus: 'partner_only',
       name: 'United States of America',
       suggestedReporterCode: 842,
       suggestionBasis: 'iso3',
+      suggestedReporterName: 'USA',
     });
     for (const query of ['US', 'USA', 'United States']) {
       const result = await runToolContract(lookupCountriesTool, { query });
@@ -1354,6 +1352,139 @@ describe('catalog search ranking', () => {
     expect(ids(ref.searchEbopsCategories('31'))).toEqual(['310']);
   });
 
+  it('characterizes bare HS, HS with words, and inner punctuation in catalog search', async () => {
+    stubFetch({
+      'HS.json': {
+        results: [
+          ...hsRows,
+          { id: '610910', text: '610910 - T-shirts, singlets and other vests; of cotton' },
+          { id: '620411', text: "620411 - Suits; women's or girls', of wool" },
+          { id: '990100', text: '990100 - Articles of HS chapter 99' },
+        ],
+      },
+      'EB.json': { results: RANKED_EB_ROWS },
+    });
+    const fresh = initComtradeReferenceService(config, storage);
+    await fresh.initialize();
+    expect(ids(fresh.searchHsCodes('HS'))).toEqual(['990100']);
+    expect(ids(fresh.searchHsCodes('HS coffee'))).toEqual([]);
+    expect(ids(fresh.searchHsCodes('t-shirts'))).toEqual(['610910']);
+    expect(ids(fresh.searchHsCodes("women's"))).toEqual(['620411']);
+    expect(ids(fresh.searchEbopsCategories('audio-visual'))).toEqual(['C.1']);
+  });
+
+  it('folds curly quotes, Unicode dashes, accents, &, slashes, edge punctuation, and HS code prefixes', async () => {
+    stubFetch({
+      'HS.json': {
+        results: [
+          ...hsRows,
+          { id: '020739', text: '020739 - Poultry cuts & offal, fresh or chilled' },
+          { id: '282520', text: '282520 - Lithium oxide and hydroxide' },
+          { id: '283691', text: '283691 - Carbonates; lithium carbonate' },
+          { id: '610910', text: '610910 - T-shirts, singlets and other vests' },
+          { id: '620411', text: "620411 - Suits; women's or girls', of wool" },
+          { id: '720110', text: '720110 - Articles of iron and steel' },
+          { id: '990100', text: '990100 - Articles of HS chapter 99' },
+        ],
+      },
+      'S4.json': {
+        results: [
+          ...s4Rows,
+          { id: '6611', text: '6611 - Façade tiles with “glazed” finish\u00A0and’trim' },
+          { id: '0741', text: '0741 - Maté and tea extracts' },
+        ],
+      },
+      'EB.json': {
+        results: [
+          ...RANKED_EB_ROWS,
+          { id: '4.1', text: '4.1 Business travel', parent: '4' },
+          { id: 'SB', text: 'Maintenance and repair services n.i.e.', parent: 'S' },
+        ],
+      },
+    });
+    const fresh = initComtradeReferenceService(config, storage);
+    await fresh.initialize();
+
+    // Reproduction & combined forms match plain equivalents
+    expect(ids(fresh.searchHsCodes('women’s'))).toEqual(ids(fresh.searchHsCodes("women's")));
+    expect(ids(fresh.searchHsCodes('women‘s'))).toEqual(['620411']);
+    expect(ids(fresh.searchHsCodes('womenʼs'))).toEqual(['620411']);
+    for (const dash of ['\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2015', '\u2212']) {
+      expect(ids(fresh.searchHsCodes(`T${dash}shirts`)), dash).toEqual(['610910']);
+    }
+    expect(ids(fresh.searchHsCodes('maté'))).toEqual(ids(fresh.searchHsCodes('mate')));
+    expect(ids(fresh.searchHsCodes('iron & steel'))).toEqual(['720110']);
+    expect(ids(fresh.searchHsCodes('iron&steel'))).toEqual(['720110']);
+    expect(ids(fresh.searchHsCodes('carbonate, lithium'))).toEqual(['283691']);
+    expect(ids(fresh.searchHsCodes('lithium,'))).toEqual(ids(fresh.searchHsCodes('lithium')));
+    expect(ids(fresh.searchHsCodes('“lithium”'))).toEqual(ids(fresh.searchHsCodes('lithium')));
+    expect(ids(fresh.searchHsCodes('“T‑shirts,”'))).toEqual(['610910']);
+    expect(ids(fresh.searchHsCodes('women’s/girls’'))).toEqual(['620411']);
+    expect(ids(fresh.searchHsCodes('poultry cuts and offal'))).toEqual(['020739']);
+    expect(fresh.searchHsCodes('poultry cuts and offal')[0]?.text).toBe(
+      '020739 - Poultry cuts & offal, fresh or chilled',
+    );
+
+    // HS code prefix forms
+    expect(ids(fresh.searchHsCodes('HS 090111'))).toEqual(['090111']);
+    expect(ids(fresh.searchHsCodes('HS 0901.11'))).toEqual(['090111']);
+    expect(ids(fresh.searchHsCodes('HS0901'))).toEqual(ids(fresh.searchHsCodes('0901')));
+    expect(ids(fresh.searchHsCodes('HS-0901'))).toEqual(ids(fresh.searchHsCodes('0901')));
+    expect(ids(fresh.searchHsCodes('HS‑0901'))).toEqual(ids(fresh.searchHsCodes('0901')));
+    expect(ids(fresh.searchHsCodes('HS:0901'))).toEqual(ids(fresh.searchHsCodes('0901')));
+    expect(ids(fresh.searchHsCodes('HS: 0901'))).toEqual(ids(fresh.searchHsCodes('0901')));
+    expect(ids(fresh.searchHsCodes('hs 0901'))).toEqual(ids(fresh.searchHsCodes('0901')));
+
+    // Negative / other-side checks
+    expect(ids(fresh.searchHsCodes('HS'))).toEqual(['990100']);
+    expect(ids(fresh.searchHsCodes('HS coffee'))).toEqual([]);
+    // Trailing "-" or ":" is not a code prefix (does not return 0901); edge punctuation trims to "hs".
+    expect(ids(fresh.searchHsCodes('HS-'))).toEqual(['990100']);
+    expect(ids(fresh.searchHsCodes('HS:'))).toEqual(['990100']);
+    expect(ids(fresh.searchHsCodes('HS::0901'))).toEqual([]);
+    expect(ids(fresh.searchHsCodes('   '))).toEqual([]);
+    expect(ids(fresh.searchHsCodes('́'))).toEqual([]);
+
+    // S4 non-ASCII catalog entries (ç, “”, NBSP, ’, é)
+    expect(ids(await fresh.searchCommodityCodes('facade', 'S4'))).toEqual(['6611']);
+    expect(ids(await fresh.searchCommodityCodes('"glazed" finish and\'trim', 'S4'))).toEqual([
+      '6611',
+    ]);
+    expect(ids(await fresh.searchCommodityCodes('mate', 'S4'))).toEqual(['0741']);
+
+    // EBOPS folding and non-goods behavior
+    expect(ids(fresh.searchEbopsCategories('travel, business'))).toEqual(['4.1']);
+    expect(ids(fresh.searchEbopsCategories('maintenance & repair'))).toEqual(['SB']);
+    expect(ids(fresh.searchEbopsCategories('postal/courier'))).toEqual(['246']);
+    expect(ids(fresh.searchEbopsCategories('audio‑visual'))).toEqual(['C.1']);
+    expect(ids(fresh.searchEbopsCategories('goods for processing abroad - goods sent'))).toEqual([
+      'Saz',
+    ]);
+    expect(ids(fresh.searchEbopsCategories('HS 3.1'))).toEqual([]);
+    expect(ids(fresh.searchEbopsCategories(',,,'))).toEqual([]);
+    expect(ids(fresh.searchEbopsCategories('///'))).toEqual([]);
+
+    // Finding 3: single-letter & initialisms do not explode; edge-punctuated codes match exact code first
+    for (const initialism of ['R&D', 'R & D', 'M&A', 'B&B', 'S&P', 'A & B']) {
+      expect(ids(fresh.searchHsCodes(initialism)), `HS ${initialism}`).toEqual([]);
+      expect(ids(fresh.searchEbopsCategories(initialism)), `EB ${initialism}`).toEqual([]);
+    }
+    expect(ids(fresh.searchEbopsCategories('SA,'))[0]).toBe('SA');
+    expect(ids(fresh.searchEbopsCategories('(SA)'))[0]).toBe('SA');
+    expect(ids(fresh.searchEbopsCategories('3,'))[0]).toBe('3');
+    expect(ids(fresh.searchEbopsCategories('3.1,'))[0]).toBe('3.1');
+    expect(ids(fresh.searchHsCodes('090111,'))).toEqual(['090111']);
+    expect(ids(fresh.searchHsCodes('(0901)'))[0]).toBe('0901');
+    expect(ids(await fresh.searchCommodityCodes('071.1,', 'S4'))[0]).toBe('0711');
+
+    // Finding 4: leading HS prefix stripped only for HS/H0-H6, never S1-S4/SS/B4/B5
+    expect(ids(await fresh.searchCommodityCodes('HS 071', 'S4'))).toEqual([]);
+    expect(ids(await fresh.searchCommodityCodes('HS071', 'S4'))).toEqual([]);
+    expect(ids(await fresh.searchCommodityCodes('HS-071', 'S4'))).toEqual([]);
+    expect(ids(await fresh.searchCommodityCodes('HS: 071', 'S4'))).toEqual([]);
+    expect(ids(await fresh.searchCommodityCodes('HS 071.1', 'S4'))).toEqual([]);
+  });
+
   it('tables the tiers: exact, prefix, whole word past a first embedded hit, then substring', () => {
     const tiers = initComtradeReferenceService(config, storage);
     // @ts-expect-error — seeding private map
@@ -1450,6 +1581,39 @@ describe('catalog search ranking', () => {
         expectLinearGrowth((size) => search(queryOf(size)), 5_000, 32);
       }
     });
+
+    it.each<[string, (size: number) => string, number]>([
+      ['spaces before ampersand', (size) => `${' '.repeat(size - 1)}&`, 5_000],
+      ['ampersand run', (size) => '&'.repeat(size), 5_000],
+      ['spaced single-letter ampersand chain', (size) => 'a & '.repeat(size / 4), 5_000],
+      ['dotted initialism run', (size) => 'a.'.repeat(size / 2), 5_000],
+      ['inner punctuation run', (size) => `a${'!'.repeat(size - 2)}a`, 5_000],
+      ['edge punctuation run', (size) => `${'!'.repeat(size / 2)}a${'!'.repeat(size / 2)}`, 5_000],
+      ['dots before st', (size) => `${'.'.repeat(size - 2)}st`, 5_000],
+      ['slash run', (size) => '/'.repeat(size), 5_000],
+      ['HS prefix with spaces and letter', (size) => `HS${' '.repeat(size - 3)}a`, 5_000],
+      // Below Bun's ~80k UTF-16 regex switch (1k → 64k is still a full 64× span).
+      ['Unicode dash run', (size) => '\u2011'.repeat(size), 1_000],
+      [
+        'curly quote run',
+        (size) => `${'\u201c'.repeat(size / 2)}a${'\u201d'.repeat(size / 2)}`,
+        1_000,
+      ],
+      ['one long line ending in a break', (size) => `${'§1 x'.repeat(size / 4)}\ny`, 1_000],
+      ['breaks throughout', (size) => '  \r\n'.repeat(size / 4), 1_000],
+    ])(
+      'folds and trims punctuation linearly across catalog and country searches for %s',
+      { timeout: 0 },
+      (_shape, queryOf, base) => {
+        for (const search of [
+          (query: string) => () => ref.searchHsCodes(query),
+          (query: string) => () => ref.searchEbopsCategories(query),
+          (query: string) => () => ref.searchCountries(query),
+        ]) {
+          expectLinearGrowth((size) => search(queryOf(size)), base, 32);
+        }
+      },
+    );
 
     it('scales linearly in rows and description length when every position is a hit', () => {
       /** A catalog of `rows` descriptions, each `length` letters long: "aa" occurs, never whole. */
@@ -1839,6 +2003,103 @@ describe('country lookup by common, official, and accent-free names', () => {
     expect(ids('sri')).toContain(144);
   });
 
+  it('characterizes raw partial, stop-word, and ISO-code country queries before folding changes', async () => {
+    stubFetch({
+      'Reporters.json': {
+        results: [
+          ...reporters,
+          reporterRow(20, 'Andorra', 'AD', 'AND', '1900-01-01'),
+          reporterRow(780, 'Trinidad and Tobago', 'TT', 'TTO', '1900-01-01'),
+        ],
+      },
+      'partnerAreas.json': { results: partners },
+    });
+    const fresh = initComtradeReferenceService(config, storage);
+    await fresh.initialize();
+    const lookupIds = (query: string) => fresh.searchCountries(query).map((entry) => entry.id);
+    expect(lookupIds('AND')[0]).toBe(20);
+    expect(lookupIds('the')).toContain(528);
+    expect(lookupIds('Trinidad an')).toEqual([780]);
+    expect(lookupIds('Saint Vincent and t')).toEqual([670]);
+    expect(lookupIds('&')).toEqual([]);
+    expect(lookupIds('Guinea')[0]).toBe(324);
+    expect(lookupIds('UK')[0]).toBe(826);
+  });
+
+  it('folds punctuation, &, hyphens, periods, and stop words and/the in country names and aliases', async () => {
+    stubFetch({
+      'Reporters.json': {
+        results: [
+          ...reporters,
+          reporterRow(20, 'Andorra', 'AD', 'AND', '1900-01-01'),
+          reporterRow(70, 'Bosnia Herzegovina', 'BA', 'BIH', '1992-01-01'),
+          reporterRow(270, 'Gambia', 'GM', 'GMB', '1900-01-01'),
+          reporterRow(780, 'Trinidad and Tobago', 'TT', 'TTO', '1900-01-01'),
+        ],
+      },
+      'partnerAreas.json': {
+        results: [...partners, partnerRow(850, 'US Virgin Isds', 'VI', 'VIR', '1900-01-01')],
+      },
+    });
+    const fresh = initComtradeReferenceService(config, storage);
+    await fresh.initialize();
+    const lookupIds = (query: string) => fresh.searchCountries(query).map((entry) => entry.id);
+
+    for (const [query, expectedTop] of [
+      ['Bosnia and Herzegovina', 70],
+      ['Trinidad & Tobago', 780],
+      ['Trinidad&Tobago', 780],
+      ['The Netherlands', 528],
+      ['The Gambia', 270],
+      ['Guinea Bissau', 624],
+      ['Guinea‑Bissau', 624],
+      ['Guinea–Bissau', 624],
+      ['Viet-Nam', 704],
+      ['Cote d Ivoire', 384],
+      ['U.S.A.', 842],
+      ['U.S. Virgin Isds', 850],
+      ['St. Kitts & Nevis', 659],
+      ['St Vincent & the Grenadines', 670],
+      ['Dem Rep of Congo', 180],
+      ['Timor Leste', 626],
+      ['U.K.', 826],
+      ['The UK', 826],
+      ['U.A.E.', 784],
+      ['D.R.C.', 180],
+      ['South-Korea', 410],
+      ['East-Timor', 626],
+    ] as const) {
+      expect(lookupIds(query)[0], query).toBe(expectedTop);
+    }
+
+    // Order of st/st. expansion vs period drop: St. Lucia -> saint lucia, S.T. -> Sao Tome (678) only
+    expect(lookupIds('St. Lucia')).toEqual([662]);
+    expect(lookupIds('S.T.')).toEqual([678]);
+    expect(lookupIds('S.T')).toEqual([678]);
+    expect(lookupIds('U.S.')).toEqual([842, 841, 840]);
+    expect(lookupIds('U.S')).toEqual([842, 841, 840]);
+    expect(lookupIds('The U.S.')).toEqual([842, 841, 840]);
+    expect(lookupIds('D.E.')).toEqual([276, 280]);
+    expect(lookupIds('A.N.D.')).toEqual([20]);
+    expect(lookupIds('A.N.D')).toEqual([20]);
+    expect(lookupIds('F.R.')).toEqual([251, 250]);
+    expect(lookupIds('G.B.')).toEqual([826]);
+    expect(lookupIds('X.Y.')).toEqual([]);
+    expect(lookupIds('Q.Z.')).toEqual([]);
+    expect(lookupIds('E.N.')).toEqual([]);
+    expect(lookupIds('I.A.')).toEqual([]);
+
+    // Raw-only and ISO queries remain intact
+    expect(lookupIds('AND')[0]).toBe(20);
+    expect(lookupIds('ST')[0]).toBe(678);
+    expect(lookupIds('Trinidad an')).toEqual([780]);
+    expect(lookupIds('Saint Vincent and t')).toEqual([670]);
+    expect(lookupIds('&')).toEqual([]);
+    expect(lookupIds('and & the')).toEqual([]);
+    expect(lookupIds('Guinea')[0]).toBe(324);
+    expect(lookupIds('UK')[0]).toBe(826);
+  });
+
   it.each([
     ['St Kitts', 659],
     ['St. Lucia', 662],
@@ -2007,7 +2268,7 @@ describe('country lookup by common, official, and accent-free names', () => {
       ],
     });
     expect(JSON.stringify(result.content)).toContain('**Puerto Rico** (code: 630)');
-    const { countries } = countriesResource.handler({}, createMockContext());
+    const { countries } = await countriesResource.handler({}, createMockContext());
     expect(countries.find((entry) => entry.id === 630)?.name).toBe('Puerto Rico');
     expect(countries.find((entry) => entry.id === 837)?.iso3).toBe('X1');
   });
@@ -2110,7 +2371,7 @@ describe('published-under counterparts and catalog notes', () => {
   const ids = (query: string, role?: 'reporter' | 'partner') =>
     ref.searchCountries(query, role).map((entry) => entry.id);
   /** The match codes and notice of a lookup, after checking the notice reached content[] too. */
-  async function lookup(input: Record<string, unknown>) {
+  async function lookup(input: Parameters<typeof runToolContract<typeof lookupCountriesTool>>[1]) {
     const result = await runToolContract(lookupCountriesTool, input);
     const { matches, notice } = result.structuredContent as {
       matches: { id: number }[];
@@ -2244,5 +2505,474 @@ describe('published-under counterparts and catalog notes', () => {
     await ref.initialize();
     expect(ref.getCountryByCode(531)).not.toHaveProperty('note');
     expect(ids('curacao')).toEqual([531]);
+  });
+});
+
+describe('period-aware area-code validity and ISO-3 counterparts', () => {
+  const reporters = [
+    reporterRow(356, 'India (...1974)', 'IN', 'IND', '1900-01-01', '1974-12-31'),
+    reporterRow(699, 'India', 'IN', 'IND', '1975-01-01'),
+    reporterRow(841, 'USA and Puerto Rico (...1980)', 'US', 'USA', '1900-01-01', '1980-12-31'),
+    reporterRow(842, 'USA', 'US', 'USA', '1981-01-01'),
+    reporterRow(868, 'Rep. of Vietnam (...1974)', 'VN', 'VNM', '1900-01-01', '1974-12-31'),
+    reporterRow(704, 'Viet Nam', 'VN', 'VNM', '1975-01-01'),
+    reporterRow(866, 'Dem. Rep. of Vietnam (...1974)', 'VD', 'VDR', '1900-01-01', '1974-12-31'),
+    reporterRow(736, 'Sudan (...2011)', 'SD', 'SDN', '1900-01-01', '2011-06-30'),
+    reporterRow(729, 'Sudan', 'SD', 'SDN', '2011-07-01'),
+    reporterRow(
+      532,
+      'Netherlands Antilles and Aruba (...1985)',
+      'AN',
+      'ANT',
+      '1900-01-01',
+      '1985-12-31',
+    ),
+    reporterRow(530, 'Netherlands Antilles (...2010)', 'AN', 'ANT', '1986-01-01', '2010-10-31'),
+    reporterRow(230, 'Ethiopia (...1992)', 'ET', 'ETH', '1976-01-01', '1992-12-31'),
+    reporterRow(231, 'Ethiopia', 'ET', 'ETH', '1993-01-01'),
+    reporterRow(251, 'France', 'FR', 'FRA', '1900-01-01'),
+    reporterRow(490, 'Other Asia, nes', 'S1', 'S19', '1900-01-01'),
+    reporterRow(757, 'Switzerland', 'CH', 'CHE', '1900-01-01'),
+    reporterRow(810, 'USSR (...1990)', 'SU', 'SUN', '1900-01-01', '1990-12-31'),
+    // Synthetic reporter-only sibling (absent from partnerAreas.json) plus partner-valid sibling
+    reporterRow(901, 'Testia (...1999)', 'T1', 'TST', '1900-01-01', '1999-12-31'),
+    reporterRow(902, 'Testia Reporter Only', 'T1', 'TST', '2000-01-01'),
+    reporterRow(903, 'Testia Partner And Reporter', 'T1', 'TST', '2000-01-01'),
+    reporterRow(904, 'Solo Old (...1999)', 'S9', 'SLO', '1900-01-01', '1999-12-31'),
+    reporterRow(905, 'Solo Reporter Only', 'S9', 'SLO', '2000-01-01'),
+  ];
+  const partners = [
+    partnerRow(356, 'India (...1974)', 'IN', 'IND', '1900-01-01', '1974-12-31'),
+    partnerRow(699, 'India', 'IN', 'IND', '1975-01-01'),
+    partnerRow(840, 'United States of America', 'US', 'USA', '1900-01-01'),
+    partnerRow(841, 'USA and Puerto Rico (...1980)', 'US', 'USA', '1900-01-01', '1980-12-31'),
+    partnerRow(842, 'USA', 'US', 'USA', '1981-01-01'),
+    partnerRow(868, 'Rep. of Vietnam (...1974)', 'VN', 'VNM', '1900-01-01', '1974-12-31'),
+    partnerRow(704, 'Viet Nam', 'VN', 'VNM', '1975-01-01'),
+    partnerRow(736, 'Sudan (...2011)', 'SD', 'SDN', '1900-01-01', '2011-06-30'),
+    partnerRow(729, 'Sudan', 'SD', 'SDN', '2011-07-01'),
+    partnerRow(
+      532,
+      'Netherlands Antilles and Aruba (...1985)',
+      'AN',
+      'ANT',
+      '1900-01-01',
+      '1985-12-31',
+    ),
+    partnerRow(530, 'Netherlands Antilles (...2010)', 'AN', 'ANT', '1986-01-01', '2010-10-31'),
+    partnerRow(230, 'Ethiopia (...1992)', 'ET', 'ETH', '1976-01-01', '1992-12-31'),
+    partnerRow(231, 'Ethiopia', 'ET', 'ETH', '1993-01-01'),
+    partnerRow(250, 'Metropolitan France', 'FR', 'FRA', '1900-01-01'),
+    partnerRow(251, 'France', 'FR', 'FRA', '1900-01-01'),
+    partnerRow(158, 'Taiwan, Province of China', 'TW', 'TWN', '1900-01-01'),
+    partnerRow(490, 'Other Asia, nes', 'S1', 'S19', '1900-01-01'),
+    partnerRow(756, 'Switzerland', 'CH', 'CHE', '1900-01-01'),
+    partnerRow(757, 'Switzerland', 'CH', 'CHE', '1900-01-01'),
+    partnerRow(810, 'USSR (...1990)', 'SU', 'SUN', '1900-01-01', '1990-12-31'),
+    partnerRow(901, 'Testia (...1999)', 'T1', 'TST', '1900-01-01', '1999-12-31'),
+    partnerRow(903, 'Testia Partner And Reporter', 'T1', 'TST', '2000-01-01'),
+    partnerRow(904, 'Solo Old (...1999)', 'S9', 'SLO', '1900-01-01', '1999-12-31'),
+    // Synthetic partner-only SDN entry to verify tie-breaking when two siblings match the same period
+    partnerRow(910, 'Sudan Partner Alias', 'SD', 'SDN', '1900-01-01'),
+  ];
+
+  let ref: ReferenceService;
+  let fetchSpy: MockInstance<typeof fetch>;
+
+  beforeEach(async () => {
+    fetchSpy = stubFetch({
+      'Reporters.json': { results: reporters },
+      'partnerAreas.json': { results: partners },
+    });
+    ref = initComtradeReferenceService(config, storage);
+    await ref.initialize();
+    fetchSpy.mockClear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    [
+      '356 in 2023 → 699 (India)',
+      356,
+      ['2023'],
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'India (...1974)',
+        suggestedReporterCode: 699,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'India',
+      },
+    ],
+    [
+      '356 with no period → 699 (India)',
+      356,
+      undefined,
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'India (...1974)',
+        suggestedReporterCode: 699,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'India',
+      },
+    ],
+    [
+      '699 in 1972 → 356 (India (...1974))',
+      699,
+      ['1972'],
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'India',
+        suggestedReporterCode: 356,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'India (...1974)',
+      },
+    ],
+    [
+      '840 in 1970 → 841 (USA and Puerto Rico (...1980))',
+      840,
+      ['1970'],
+      'reporter',
+      {
+        referenceStatus: 'partner_only',
+        name: 'United States of America',
+        suggestedReporterCode: 841,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'USA and Puerto Rico (...1980)',
+      },
+    ],
+    [
+      '840 in 2023 → 842 (USA)',
+      840,
+      ['2023'],
+      'reporter',
+      {
+        referenceStatus: 'partner_only',
+        name: 'United States of America',
+        suggestedReporterCode: 842,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'USA',
+      },
+    ],
+    [
+      '840 in ["2023", "1970"] → 842 (chronologically latest period wins)',
+      840,
+      ['2023', '1970'],
+      'reporter',
+      {
+        referenceStatus: 'partner_only',
+        name: 'United States of America',
+        suggestedReporterCode: 842,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'USA',
+      },
+    ],
+    [
+      '840 in ["1970", "2023"] → 842 (input order independent)',
+      840,
+      ['1970', '2023'],
+      'reporter',
+      {
+        referenceStatus: 'partner_only',
+        name: 'United States of America',
+        suggestedReporterCode: 842,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'USA',
+      },
+    ],
+    [
+      '704 in 1970 → 868 (Rep. of Vietnam (...1974))',
+      704,
+      ['1970'],
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'Viet Nam',
+        suggestedReporterCode: 868,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Rep. of Vietnam (...1974)',
+      },
+    ],
+    [
+      '736 in 2012 → 729 (Sudan)',
+      736,
+      ['2012'],
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'Sudan (...2011)',
+        suggestedReporterCode: 729,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Sudan',
+      },
+    ],
+    [
+      '736 in 201107 → 729 (Sudan)',
+      736,
+      ['201107'],
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'Sudan (...2011)',
+        suggestedReporterCode: 729,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Sudan',
+      },
+    ],
+    [
+      '729 in 201106 → 736 (Sudan (...2011))',
+      729,
+      ['201106'],
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'Sudan',
+        suggestedReporterCode: 736,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Sudan (...2011)',
+      },
+    ],
+    [
+      '532 in 1990 → 530 (Netherlands Antilles (...2010))',
+      532,
+      ['1990'],
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'Netherlands Antilles and Aruba (...1985)',
+        suggestedReporterCode: 530,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Netherlands Antilles (...2010)',
+      },
+    ],
+    [
+      '530 with no period → no suggestion when no sibling is current',
+      530,
+      undefined,
+      'reporter',
+      { referenceStatus: 'reporter', name: 'Netherlands Antilles (...2010)' },
+    ],
+    [
+      '532 with no period → no suggestion when no sibling is current',
+      532,
+      undefined,
+      'reporter',
+      { referenceStatus: 'reporter', name: 'Netherlands Antilles and Aruba (...1985)' },
+    ],
+    [
+      '530 in 2023 → no suggestion when no sibling covers 2023',
+      530,
+      ['2023'],
+      'reporter',
+      { referenceStatus: 'reporter', name: 'Netherlands Antilles (...2010)' },
+    ],
+    [
+      '736 in 2011 → valid for part of 2011, no suggestion',
+      736,
+      ['2011'],
+      'reporter',
+      { referenceStatus: 'reporter', name: 'Sudan (...2011)' },
+    ],
+    [
+      '356 in ["1970", "2023"] → valid in 1970, no suggestion',
+      356,
+      ['1970', '2023'],
+      'reporter',
+      { referenceStatus: 'reporter', name: 'India (...1974)' },
+    ],
+    [
+      '810 in 2023 → singleton expired code, no suggestion',
+      810,
+      ['2023'],
+      'reporter',
+      { referenceStatus: 'reporter', name: 'USSR (...1990)' },
+    ],
+    [
+      '757 in 2023 → current valid code, no suggestion',
+      757,
+      ['2023'],
+      'reporter',
+      { referenceStatus: 'reporter', name: 'Switzerland' },
+    ],
+    [
+      '231 in 1970 → sibling 230 not effective until 1976, no suggestion',
+      231,
+      ['1970'],
+      'reporter',
+      { referenceStatus: 'reporter', name: 'Ethiopia' },
+    ],
+    [
+      '250 in 2023 → 251 (France)',
+      250,
+      ['2023'],
+      'reporter',
+      {
+        referenceStatus: 'partner_only',
+        name: 'Metropolitan France',
+        suggestedReporterCode: 251,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'France',
+      },
+    ],
+    [
+      '158 in 2023 → 490 (Other Asia, nes)',
+      158,
+      ['2023'],
+      'reporter',
+      {
+        referenceStatus: 'partner_only',
+        name: 'Taiwan, Province of China',
+        suggestedReporterCode: 490,
+        suggestionBasis: 'published_under',
+        suggestedReporterName: 'Other Asia, nes',
+      },
+    ],
+    [
+      'tie-breaker in same latest period picks current (729) before expired (736)',
+      910,
+      ['2011'],
+      'reporter',
+      {
+        referenceStatus: 'partner_only',
+        name: 'Sudan Partner Alias',
+        suggestedReporterCode: 729,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Sudan',
+      },
+    ],
+    [
+      'reporter role picks lowest code (902) even if absent from partnerAreas.json',
+      901,
+      ['2023'],
+      'reporter',
+      {
+        referenceStatus: 'reporter',
+        name: 'Testia (...1999)',
+        suggestedReporterCode: 902,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Testia Reporter Only',
+      },
+    ],
+    [
+      'partner role skips reporter-only sibling (902) and picks partner-listed sibling (903)',
+      901,
+      ['2023'],
+      'partner',
+      {
+        referenceStatus: 'reporter',
+        name: 'Testia (...1999)',
+        suggestedReporterCode: 903,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'Testia Partner And Reporter',
+      },
+    ],
+    [
+      'partner role returns no suggestion when only sibling is absent from partnerAreas.json',
+      904,
+      ['2023'],
+      'partner',
+      { referenceStatus: 'reporter', name: 'Solo Old (...1999)' },
+    ],
+  ] as const)('%s', (_label, code, periods, role, expected) => {
+    expect(ref.getReporterStatus(code, periods, role)).toStrictEqual(expected);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('tagHsEditions deadlineAt (#88)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('characterizes tagHsEditions tagging and partial catalog failure without deadlineAt', async () => {
+    const ref = initComtradeReferenceService(config, storage);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockImplementation(async (input) => {
+        const file = new URL(String(input)).pathname.split('/').at(-1) ?? '';
+        const rows =
+          file === 'H6.json'
+            ? [
+                { id: '090111', text: 'Coffee' },
+                { id: '854143', text: 'Solar cells in modules' },
+              ]
+            : [{ id: '090111', text: 'Coffee' }];
+        return Response.json({ results: rows });
+      }),
+    );
+    const tagged = await ref.tagHsEditions(
+      [{ id: '090111' }, { id: '854143' }],
+      new AbortController().signal,
+    );
+    expect(tagged.unavailableCatalogs).toEqual([]);
+    expect(tagged.matches).toEqual([
+      { id: '090111', editions: ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'] },
+      { id: '854143', editions: ['H6'] },
+    ]);
+  });
+
+  it('short-circuits with 0 fetches when deadlineAt has already elapsed, while caller cancellation wins', async () => {
+    const ref = initComtradeReferenceService(config, storage);
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const expired = await ref.tagHsEditions(
+      [{ id: '854143' }],
+      new AbortController().signal,
+      Date.now(),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(expired.unavailableCatalogs).toEqual(['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+    expect(expired.matches).toEqual([{ id: '854143' }]);
+
+    const controller = new AbortController();
+    const reason = new DOMException('Caller cancelled', 'AbortError');
+    controller.abort(reason);
+    await expect(
+      ref.tagHsEditions([{ id: '854143' }], controller.signal, Date.now() - 100),
+    ).rejects.toBe(reason);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('degrades cleanly without throwing when deadlineAt fires mid-fetch, while caller abort still propagates', async () => {
+    vi.useFakeTimers();
+    const ref = initComtradeReferenceService(config, storage);
+    const fetchMock = vi.fn<typeof fetch>(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = ref.tagHsEditions(
+      [{ id: '854143' }],
+      new AbortController().signal,
+      Date.now() + 250,
+    );
+    await vi.advanceTimersByTimeAsync(300);
+    const result = await pending;
+    expect(result.unavailableCatalogs).toEqual(['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+    expect(result.matches).toEqual([{ id: '854143' }]);
+
+    const controller = new AbortController();
+    const abortReason = new DOMException('Caller cancelled', 'AbortError');
+    const pendingAbort = ref.tagHsEditions(
+      [{ id: '854143' }],
+      controller.signal,
+      Date.now() + 5_000,
+    );
+    controller.abort(abortReason);
+    await expect(pendingAbort).rejects.toBe(abortReason);
   });
 });

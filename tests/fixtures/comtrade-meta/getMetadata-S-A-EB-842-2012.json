@@ -1,0 +1,69 @@
+{
+  "elapsedTime": "0.23 secs",
+  "count": 2,
+  "data": [
+    {
+      "reporterCode": 842,
+      "period": 2012,
+      "typeCode": "S",
+      "freqCode": "A",
+      "datasetCode": 20842201201143100,
+      "notes": [
+        {
+          "datasetCode": 20842201201143100,
+          "typeCode": "S",
+          "freqCode": "A",
+          "period": 2012,
+          "reporterCode": 842,
+          "reporterDescription": "USA",
+          "currency": "USD",
+          "importConvFactor": "1",
+          "exportConvFactor": "1",
+          "tradeSystem": "N/A",
+          "classificationCode": "EB02",
+          "importValuation": "N/A",
+          "exportValuation": "N/A",
+          "importPartnerCountry": "N/A",
+          "exportPartnerCountry": "N/A",
+          "importPartner2Country": "N/A",
+          "exportPartner2Country": "N/A",
+          "publicationNote": "Data for this year was received from/through OECD.",
+          "publicationDate": "2019-12-12T00:00:00",
+          "publicationDateShort": "2019-12-12"
+        }
+      ]
+    },
+    {
+      "reporterCode": 842,
+      "period": 2012,
+      "typeCode": "S",
+      "freqCode": "A",
+      "datasetCode": 20842201201153100,
+      "notes": [
+        {
+          "datasetCode": 20842201201153100,
+          "typeCode": "S",
+          "freqCode": "A",
+          "period": 2012,
+          "reporterCode": 842,
+          "reporterDescription": "USA",
+          "currency": "USD",
+          "importConvFactor": "1",
+          "exportConvFactor": "1",
+          "tradeSystem": "N/A",
+          "classificationCode": "EB10",
+          "importValuation": "N/A",
+          "exportValuation": "N/A",
+          "importPartnerCountry": "N/A",
+          "exportPartnerCountry": "N/A",
+          "importPartner2Country": "N/A",
+          "exportPartner2Country": "N/A",
+          "publicationNote": "Revised Data: Data for this period was published before; the revised data was collected from Bureau of Economic Analysis on 02 Sep 22.",
+          "publicationDate": "2022-09-19T19:06:26.503",
+          "publicationDateShort": "2022-09-19"
+        }
+      ]
+    }
+  ],
+  "error": ""
+}

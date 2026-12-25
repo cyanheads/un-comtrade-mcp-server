@@ -3,20 +3,28 @@
  * @module tests/tools/get-trade-balance.tool.test
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { getTradeBalanceTool } from '@/mcp-server/tools/definitions/get-trade-balance.tool.js';
 import {
   ComtradeDataService,
   getComtradeDataService,
   initComtradeDataService,
 } from '@/services/comtrade-data/comtrade-data-service.js';
+import { initComtradeMetaService } from '@/services/comtrade-meta/comtrade-meta-service.js';
 import {
   ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
+
+const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
+const META_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-meta');
+const readPreviewFixture = (name: string) => readFileSync(join(PREVIEW_FIXTURES, name), 'utf8');
+const readMetaFixture = (name: string) => readFileSync(join(META_FIXTURES, name), 'utf8');
 
 const mockConfig = {} as Parameters<typeof initComtradeDataService>[0];
 const mockStorage = {} as Parameters<typeof initComtradeDataService>[1];
@@ -45,7 +53,7 @@ const IMPORT_RECORD = {
 };
 
 describe('getTradeBalanceTool', () => {
-  let fetchMock: ReturnType<typeof vi.spyOn>;
+  let fetchMock: MockInstance<ComtradeDataService['fetchTradeData']>;
 
   beforeEach(() => {
     initComtradeDataService(mockConfig, mockStorage);
@@ -527,7 +535,7 @@ describe('getTradeBalanceTool', () => {
         reporter_code: 842,
         period: ['2023'],
         classification,
-        cmd_code,
+        cmd_code: [...cmd_code],
       });
       expect(fetchMock).not.toHaveBeenCalled();
       expect(result.isError).toBe(true);
@@ -605,7 +613,7 @@ describe('getTradeBalanceTool', () => {
         reporter_code: 840,
         period: ['2022'],
         classification,
-        ...(cmd_code && { cmd_code }),
+        ...(cmd_code && { cmd_code: [...cmd_code] }),
       });
       expect(result.isError).not.toBe(true);
       expect(fetchMock.mock.calls.map(([params]) => params.cmdCode)).toEqual([cmdCode, cmdCode]);
@@ -820,6 +828,8 @@ describe('getTradeBalanceTool', () => {
     const result = await getTradeBalanceTool.handler(input, ctx);
     expect(result.mirrorCaveat).toBeTruthy();
     expect(result.mirrorCaveat.toLowerCase()).toContain('mirror');
+    expect(result.mirrorCaveat).toContain('comtrade_get_data_availability');
+    expect(result.mirrorCaveat).toContain('include_reporting_basis');
   });
 
   it('preserves distinct reference notices from both trade directions', async () => {
@@ -863,7 +873,7 @@ describe('getTradeBalanceTool', () => {
         'Balance reflects values as reported by this country. Mirror asymmetry is common.',
     };
     const blocks = getTradeBalanceTool.format!(output);
-    expect(blocks[0].type).toBe('text');
+    expect(blocks[0]?.type).toBe('text');
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('2022');
     expect(text).toContain('Exports');
@@ -878,6 +888,17 @@ describe('getTradeBalanceTool', () => {
 describe('getTradeBalanceTool partner-only reporters and frequency inference', () => {
   const statuses = new Map<number, ReporterStatus>([
     [840, { referenceStatus: 'reporter', name: 'USA' }],
+    [152, { referenceStatus: 'reporter', name: 'Chile' }],
+    [
+      356,
+      {
+        referenceStatus: 'reporter',
+        name: 'India (...1974)',
+        suggestedReporterCode: 699,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'India',
+      },
+    ],
     [
       250,
       {
@@ -885,6 +906,7 @@ describe('getTradeBalanceTool partner-only reporters and frequency inference', (
         name: 'Metropolitan France',
         suggestedReporterCode: 251,
         suggestionBasis: 'iso3',
+        suggestedReporterName: 'France',
       },
     ],
     [
@@ -899,7 +921,7 @@ describe('getTradeBalanceTool partner-only reporters and frequency inference', (
     ],
     [0, { referenceStatus: 'partner_only', name: 'World' }],
   ]);
-  let fetchMock: ReturnType<typeof vi.spyOn>;
+  let fetchMock: MockInstance<ComtradeDataService['fetchTradeData']>;
   beforeEach(() => {
     initComtradeDataService(mockConfig, mockStorage);
     initComtradeReferenceService(mockConfig, mockStorage);
@@ -918,7 +940,7 @@ describe('getTradeBalanceTool partner-only reporters and frequency inference', (
       period: ['2022'],
     });
     const message =
-      'No trade data found for reporter 250, periods [2022]. Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 shares its ISO-3 identity. Retry with reporter_code 251.';
+      'No trade data found for reporter 250, periods [2022]. Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 (France) shares its ISO-3 identity. Retry with reporter_code 251.';
     expect(fetchMock).toHaveBeenCalledTimes(2);
     for (const [params] of fetchMock.mock.calls)
       expect(params).toMatchObject({ reporterCode: 250 });
@@ -936,7 +958,7 @@ describe('getTradeBalanceTool partner-only reporters and frequency inference', (
     });
     const text = textOf(result);
     expect(text).toContain(
-      'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 shares its ISO-3 identity. Retry with reporter_code 251.',
+      'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 (France) shares its ISO-3 identity. Retry with reporter_code 251.',
     );
     expect(text).toContain('reason partner_only_reporter');
   });
@@ -1015,7 +1037,7 @@ describe('getTradeBalanceTool partner-only reporters and frequency inference', (
     expect(result.structuredContent).toMatchObject({
       error: {
         message:
-          'No trade data found for reporter 158 and partner 250, periods [2023]. Reporter 158 (Taiwan, Province of China) is a partner-only code in UN Comtrade reference data; UN Comtrade publishes its trade under reporter 490 (Other Asia, nes). Retry with reporter_code 490. Partner 250 (Metropolitan France) shares its ISO-3 identity with 251. Retry with partner_code 251.',
+          'No trade data found for reporter 158 and partner 250, periods [2023]. Reporter 158 (Taiwan, Province of China) is a partner-only code in UN Comtrade reference data; UN Comtrade publishes its trade under reporter 490 (Other Asia, nes). Retry with reporter_code 490. Partner 250 (Metropolitan France) shares its ISO-3 identity with 251 (France). Retry with partner_code 251.',
         data: {
           reason: 'partner_only_reporter',
           suggestedReporterCode: 490,
@@ -1026,11 +1048,94 @@ describe('getTradeBalanceTool partner-only reporters and frequency inference', (
     });
   });
 
+  it('suggests partner_code 699 in no_data for expired partner 356 in 2023', async () => {
+    const result = await runToolContract(getTradeBalanceTool, {
+      reporter_code: 152,
+      partner_code: 356,
+      period: ['2023'],
+    });
+    const sentence =
+      'Partner 356 (India (...1974)) is not valid for the requested period in UN Comtrade reference data; 699 (India) shares its ISO-3 identity. Retry with partner_code 699.';
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        message: `No trade data found for reporter 152 and partner 356, periods [2023]. ${sentence}`,
+        data: {
+          reason: 'no_data',
+          suggestedPartnerCode: 699,
+          recovery: { hint: 'Retry with partner_code 699.' },
+        },
+      },
+    });
+    expect(textOf(result)).toContain(sentence);
+    expect(textOf(result)).not.toContain('comtrade_get_data_availability');
+  });
+
+  it('suggests reporter_code 699 in no_data for expired reporter 356 in 2023', async () => {
+    const result = await runToolContract(getTradeBalanceTool, {
+      reporter_code: 356,
+      period: ['2023'],
+    });
+    const sentence =
+      'Reporter 356 (India (...1974)) is not valid for the requested period in UN Comtrade reference data; reporter 699 (India) shares its ISO-3 identity. Retry with reporter_code 699.';
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        message: `No trade data found for reporter 356, periods [2023]. ${sentence}`,
+        data: {
+          reason: 'no_data',
+          suggestedReporterCode: 699,
+          recovery: { hint: 'Retry with reporter_code 699.' },
+        },
+      },
+    });
+    expect(textOf(result)).toContain(sentence);
+  });
+
+  it('suggests both reporter_code and partner_code in no_data when both are out of period', async () => {
+    const result = await runToolContract(getTradeBalanceTool, {
+      reporter_code: 356,
+      partner_code: 250,
+      period: ['2023'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: {
+          reason: 'no_data',
+          suggestedReporterCode: 699,
+          suggestedPartnerCode: 251,
+          recovery: { hint: 'Retry with reporter_code 699 and partner_code 251.' },
+        },
+      },
+    });
+    expect(textOf(result)).toContain('Retry with reporter_code 699 and partner_code 251.');
+  });
+
+  it('suggests both codes in partner_only_reporter when partner is an out-of-period reporter', async () => {
+    const result = await runToolContract(getTradeBalanceTool, {
+      reporter_code: 250,
+      partner_code: 356,
+      period: ['2023'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: {
+          reason: 'partner_only_reporter',
+          suggestedReporterCode: 251,
+          suggestedPartnerCode: 699,
+          recovery: { hint: 'Retry with reporter_code 251 and partner_code 699.' },
+        },
+      },
+    });
+  });
+
   it.each([
     [842, 'No trade data found for reporter 842 and partner 10, periods [2022, 2023]', 'no_data'],
     [
       250,
-      'No trade data found for reporter 250 and partner 10, periods [2022, 2023]. Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 shares its ISO-3 identity. Retry with reporter_code 251.',
+      'No trade data found for reporter 250 and partner 10, periods [2022, 2023]. Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 (France) shares its ISO-3 identity. Retry with reporter_code 251.',
       'partner_only_reporter',
     ],
   ] as const)(
@@ -1258,4 +1363,550 @@ describe('getTradeBalanceTool on the keyless data service', () => {
       });
     },
   );
+
+  it('characterizes single-flow, neither-flow, and cross-period cmdCodesWithoutRecords baseline', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const flowCode = url.searchParams.get('flowCode');
+      const period = url.searchParams.get('period');
+      if (period === '2021' && flowCode === 'X') {
+        return Response.json({
+          count: 1,
+          data: [
+            {
+              ...EXPORT_RECORD,
+              period: '2021',
+              cmdCode: '854140',
+              motCode: 0,
+              customsCode: 'C00',
+              partner2Code: 0,
+            },
+          ],
+        });
+      }
+      return Response.json({ count: 0, data: [] });
+    });
+    const run = runToolContract(getTradeBalanceTool, {
+      reporter_code: 840,
+      period: ['2021', '2022'],
+      cmd_code: ['854140', '999999'],
+    });
+    await vi.runAllTimersAsync();
+    const result = await run;
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      cmdCodesWithoutRecords: ['999999'],
+      periods: [
+        { period: '2021', note: 'Export data only; no import data found for this period.' },
+        { period: '2022', note: 'No export or import data found for this period.' },
+      ],
+    });
+  });
+
+  it('reports per-period cmdCodesWithoutRecords for China 2021-2022 854140/854143 on both surfaces (#87 repro 4)', async () => {
+    const previewCalls: string[] = [];
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (!url.pathname.startsWith('/public/v1/preview/'))
+        throw new Error(`Unexpected fetch ${url.pathname}`);
+      const period = url.searchParams.get('period') ?? '';
+      const flowCode = url.searchParams.get('flowCode') ?? '';
+      previewCalls.push(`${flowCode}:${period}`);
+      const fixture = JSON.parse(
+        readPreviewFixture(
+          period === '2021'
+            ? 'preview-87-chn-2021-854140-854143-m.json'
+            : 'preview-87-chn-2022-854140-854143-m.json',
+        ),
+      ) as { count: number; data: Record<string, unknown>[] };
+      return Response.json({
+        count: fixture.count,
+        data: fixture.data.map((row) => ({ ...row, flowCode })),
+      });
+    });
+    const run = runToolContract(getTradeBalanceTool, {
+      reporter_code: 156,
+      period: ['2021', '2022'],
+      cmd_code: ['854140', '854143'],
+    });
+    await vi.runAllTimersAsync();
+    const result = await run;
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).not.toHaveProperty('cmdCodesWithoutRecords');
+    expect(result.structuredContent).toMatchObject({
+      periods: [
+        { period: '2021', cmdCodesWithoutRecords: ['854143'] },
+        { period: '2022', cmdCodesWithoutRecords: ['854140'] },
+      ],
+    });
+    const text = textOf(result);
+    expect(text).toContain('### Period: 2021');
+    expect(text).toContain('**Commodity codes without records:** 854143');
+    expect(text).toContain('### Period: 2022');
+    expect(text).toContain('**Commodity codes without records:** 854140');
+    expect(previewCalls.sort()).toEqual(['M:2021', 'M:2022', 'X:2021', 'X:2022']);
+  });
+
+  it('treats single-flow coverage as present, deduplicates top-level cmdCodesWithoutRecords, and handles AG<n>/YYYYMM/zero-value/truncated/omitted/neither-flow boundaries (#87)', async () => {
+    /**
+     * 1. Single-flow coverage (854140 in exports only, 854143 in imports only => no gap for 202101);
+     *    202102 has zero-value 854140 in exports only => cmdCodesWithoutRecords: ['854143'];
+     *    999999 is missing across all periods; 202103 has neither flow.
+     */
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const flowCode = url.searchParams.get('flowCode');
+      const period = url.searchParams.get('period');
+      const agg = { motCode: 0, customsCode: 'C00', partner2Code: 0 };
+      if (period === '202101') {
+        return Response.json({
+          count: 1,
+          data:
+            flowCode === 'X'
+              ? [
+                  {
+                    ...EXPORT_RECORD,
+                    ...agg,
+                    period: '202101',
+                    cmdCode: '854140',
+                    primaryValue: 100,
+                  },
+                ]
+              : [
+                  {
+                    ...IMPORT_RECORD,
+                    ...agg,
+                    period: '202101',
+                    cmdCode: '854143',
+                    primaryValue: 0,
+                  },
+                ],
+        });
+      }
+      if (period === '202102') {
+        return Response.json({
+          count: flowCode === 'X' ? 1 : 0,
+          data:
+            flowCode === 'X'
+              ? [{ ...EXPORT_RECORD, ...agg, period: '202102', cmdCode: '854140', primaryValue: 0 }]
+              : [],
+        });
+      }
+      return Response.json({ count: 0, data: [] });
+    });
+    const monthlyRun = runToolContract(getTradeBalanceTool, {
+      reporter_code: 840,
+      period: ['202101', '202102', '202103'],
+      cmd_code: ['854140', '854143', '999999'],
+    });
+    await vi.runAllTimersAsync();
+    const monthly = await monthlyRun;
+    expect(monthly.structuredContent).toMatchObject({
+      cmdCodesWithoutRecords: ['999999'],
+      periods: [
+        { period: '202101' },
+        { period: '202102', cmdCodesWithoutRecords: ['854143'] },
+        { period: '202103', note: 'No export or import data found for this period.' },
+      ],
+    });
+    const monthlyPeriods = (monthly.structuredContent as { periods: Record<string, unknown>[] })
+      .periods;
+    expect(monthlyPeriods[0]).not.toHaveProperty('cmdCodesWithoutRecords');
+    expect(monthlyPeriods[2]).not.toHaveProperty('cmdCodesWithoutRecords');
+
+    // 2. AG4 selector matching by native level
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const period = url.searchParams.get('period');
+      const flowCode = url.searchParams.get('flowCode');
+      const agg = { motCode: 0, customsCode: 'C00', partner2Code: 0 };
+      if (period === '2021') {
+        return Response.json({
+          count: 1,
+          data: [
+            {
+              ...(flowCode === 'X' ? EXPORT_RECORD : IMPORT_RECORD),
+              ...agg,
+              period: '2021',
+              cmdCode: '8541',
+              primaryValue: 50,
+            },
+          ],
+        });
+      }
+      return Response.json({
+        count: 1,
+        data: [
+          {
+            ...(flowCode === 'X' ? EXPORT_RECORD : IMPORT_RECORD),
+            ...agg,
+            period: '2022',
+            cmdCode: '8542',
+            primaryValue: 50,
+          },
+        ],
+      });
+    });
+    const agRun = runToolContract(getTradeBalanceTool, {
+      reporter_code: 840,
+      period: ['2021', '2022'],
+      cmd_code: ['AG4', '8542'],
+    });
+    await vi.runAllTimersAsync();
+    const ag = await agRun;
+    expect(ag.structuredContent).toMatchObject({
+      periods: [{ period: '2021', cmdCodesWithoutRecords: ['8542'] }, { period: '2022' }],
+    });
+    expect(
+      (ag.structuredContent as { periods: Record<string, unknown>[] }).periods[1],
+    ).not.toHaveProperty('cmdCodesWithoutRecords');
+
+    // 3. Truncated suppresses per-period cmdCodesWithoutRecords
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const period = url.searchParams.get('period');
+      const flowCode = url.searchParams.get('flowCode');
+      const agg = { motCode: 0, customsCode: 'C00', partner2Code: 0 };
+      return Response.json({
+        count: period === '2021' ? 500 : 1,
+        data: [
+          {
+            ...(flowCode === 'X' ? EXPORT_RECORD : IMPORT_RECORD),
+            ...agg,
+            period,
+            cmdCode: period === '2021' ? '854140' : '854143',
+          },
+        ],
+      });
+    });
+    const truncatedRun = runToolContract(getTradeBalanceTool, {
+      reporter_code: 840,
+      period: ['2021', '2022'],
+      cmd_code: ['854140', '854143'],
+    });
+    await vi.runAllTimersAsync();
+    const truncated = await truncatedRun;
+    for (const p of (truncated.structuredContent as { periods: Record<string, unknown>[] })
+      .periods) {
+      expect(p).not.toHaveProperty('cmdCodesWithoutRecords');
+    }
+
+    // 4. Omitted cmd_code suppresses per-period cmdCodesWithoutRecords
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const period = url.searchParams.get('period');
+      const flowCode = url.searchParams.get('flowCode');
+      const agg = { motCode: 0, customsCode: 'C00', partner2Code: 0 };
+      return Response.json({
+        count: period === '2021' ? 1 : 0,
+        data:
+          period === '2021'
+            ? [
+                {
+                  ...(flowCode === 'X' ? EXPORT_RECORD : IMPORT_RECORD),
+                  ...agg,
+                  period: '2021',
+                  cmdCode: 'TOTAL',
+                },
+              ]
+            : [],
+      });
+    });
+    const omittedRun = runToolContract(getTradeBalanceTool, {
+      reporter_code: 840,
+      period: ['2021', '2022'],
+    });
+    await vi.runAllTimersAsync();
+    const omitted = await omittedRun;
+    for (const p of (omitted.structuredContent as { periods: Record<string, unknown>[] }).periods) {
+      expect(p).not.toHaveProperty('cmdCodesWithoutRecords');
+    }
+  });
+});
+
+describe('getTradeBalanceTool HS edition diagnosis (#89)', () => {
+  const HS_CATALOG_ROWS: Record<string, { id: string; text: string }[]> = {
+    'H5.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854140', text: 'Photosensitive semiconductor devices' },
+    ],
+    'H6.json': [
+      { id: '090111', text: 'Coffee' },
+      { id: '854143', text: 'Photovoltaic cells assembled in modules' },
+    ],
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useFakeTimers();
+    initComtradeDataService(mockConfig, mockStorage);
+    initComtradeReferenceService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+  });
+
+  afterEach(() => {
+    getComtradeDataService().dispose();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function stubRouted(options: {
+    preview: (url: URL) => Promise<Response> | Response;
+    getDA?: (url: URL) => Promise<Response> | Response;
+    failCatalog?: string;
+    hangCatalog?: boolean;
+    onCatalogStart?: () => void;
+  }) {
+    const calls = { preview: 0, getDA: 0, getDAUrls: [] as URL[], catalogs: [] as string[] };
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      if (
+        url.pathname.startsWith('/public/v1/preview/') ||
+        url.pathname.startsWith('/data/v1/get/')
+      ) {
+        calls.preview++;
+        return options.preview(url);
+      }
+      if (url.pathname.startsWith('/public/v1/getDA/')) {
+        calls.getDA++;
+        calls.getDAUrls.push(url);
+        if (options.getDA) return options.getDA(url);
+        return Response.json({ data: [] });
+      }
+      if (url.pathname.startsWith('/files/v1/app/reference/')) {
+        const file = url.pathname.split('/').at(-1) ?? '';
+        calls.catalogs.push(file);
+        if (options.hangCatalog) {
+          options.onCatalogStart?.();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+        }
+        if (options.failCatalog === file) return new Response('missing', { status: 404 });
+        const rows = HS_CATALOG_ROWS[file];
+        if (rows) return Response.json({ results: rows });
+      }
+      throw new Error(`Unexpected fetch ${url.pathname}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return { calls, fetchMock };
+  }
+
+  async function run(args: Parameters<typeof runToolContract<typeof getTradeBalanceTool>>[1]) {
+    const pending = runToolContract(getTradeBalanceTool, args);
+    await vi.runAllTimersAsync();
+    return pending;
+  }
+
+  it('explains HS edition mismatch in no_data message and recovery hint for China 2022 854140, with #91 partner hint first and 0 getDA for partner-only reporter (#89)', async () => {
+    const getda156 = readMetaFixture('getDA-C-A-HS-156-2021-2022.json');
+    const { calls } = stubRouted({
+      preview: () => Response.json({ count: 0, data: [] }),
+      getDA: () => new Response(getda156, { headers: { 'content-type': 'application/json' } }),
+    });
+
+    const empty = await run({
+      reporter_code: 156,
+      period: ['2022'],
+      cmd_code: ['854140'],
+    });
+    expect(empty.isError).toBe(true);
+    expect(calls.preview).toBe(2);
+    expect(calls.getDA).toBe(1);
+    const expectedSentence =
+      'HS 854140 is not listed in H6, used by reporter 156 for 2022. Search H6 with comtrade_search_commodities for the matching code.';
+    expect(empty.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'no_data',
+          recovery: { hint: expect.stringContaining('Search H6 with comtrade_search_commodities') },
+        },
+        message: expect.stringContaining(expectedSentence),
+      },
+    });
+    const emptyText = textOf(empty);
+    expect(emptyText).toContain(expectedSentence);
+    expect(emptyText).not.toContain('comtrade_get_data_availability');
+
+    // #91 partner counterpart hint comes first before #89 sentence
+    vi.spyOn(ComtradeReferenceService.prototype, 'getReporterStatus').mockImplementation(
+      (code, _periods, role) =>
+        role === 'partner' && code === 840
+          ? {
+              referenceStatus: 'partner_only',
+              name: 'United States of America',
+              suggestedReporterCode: 842,
+              suggestionBasis: 'iso3',
+              suggestedReporterName: 'USA',
+            }
+          : { referenceStatus: 'reporter', name: 'China' },
+    );
+    const withPartner = await run({
+      reporter_code: 156,
+      partner_code: 840,
+      period: ['2022'],
+      cmd_code: ['854140'],
+    });
+    const partnerMsg = (withPartner.structuredContent as { error: { message: string } }).error
+      .message;
+    expect(partnerMsg.indexOf('Retry with partner_code 842.')).toBeGreaterThan(-1);
+    expect(partnerMsg.indexOf('Retry with partner_code 842.')).toBeLessThan(
+      partnerMsg.indexOf(expectedSentence),
+    );
+
+    // Partner-only reporter 250 -> 0 getDA calls
+    const beforePo = calls.getDA;
+    vi.spyOn(ComtradeReferenceService.prototype, 'getReporterStatus').mockReturnValue({
+      referenceStatus: 'partner_only',
+      name: 'Metropolitan France',
+      suggestedReporterCode: 251,
+      suggestionBasis: 'iso3',
+      suggestedReporterName: 'France',
+    });
+    const po = await run({
+      reporter_code: 250,
+      period: ['2022'],
+      cmd_code: ['854140'],
+    });
+    expect(po.structuredContent).toMatchObject({
+      error: { data: { reason: 'partner_only_reporter' } },
+    });
+    expect(calls.getDA).toBe(beforePo);
+  });
+
+  it('replaces empty-period availability notice for China 2021-2022 854140 and reuses returned-row editions with 0 getDA for 854140/854143 (#89)', async () => {
+    const getda156 = readMetaFixture('getDA-C-A-HS-156-2021-2022.json');
+    const partial = stubRouted({
+      preview: (url) => {
+        const period = url.searchParams.get('period');
+        const flowCode = url.searchParams.get('flowCode');
+        if (period === '2021') {
+          const fixture = JSON.parse(readPreviewFixture('preview-87-chn-2021-854140-x.json')) as {
+            count: number;
+            data: Record<string, unknown>[];
+          };
+          return Response.json({
+            count: fixture.count,
+            data: fixture.data.map((r) => ({ ...r, flowCode })),
+          });
+        }
+        return Response.json({ count: 0, data: [] });
+      },
+      getDA: () => new Response(getda156, { headers: { 'content-type': 'application/json' } }),
+    });
+    const partialRes = await run({
+      reporter_code: 156,
+      period: ['2021', '2022'],
+      cmd_code: ['854140'],
+    });
+    expect(partial.calls.getDA).toBe(1);
+    expect(partial.calls.getDAUrls[0]?.searchParams.get('period')).toBe('2022');
+    const partialNotice = (partialRes.structuredContent as { notice?: string }).notice ?? '';
+    expect(partialNotice).toContain(
+      'HS 854140 is not listed in H6, used by reporter 156 for 2022. Search H6 with comtrade_search_commodities for the matching code.',
+    );
+    expect(partialNotice).not.toContain('comtrade_get_data_availability');
+
+    // Repro 4: 2021 returns H5 (854140), 2022 returns H6 (854143) -> 0 getDA calls!
+    const reuse = stubRouted({
+      preview: (url) => {
+        const period = url.searchParams.get('period');
+        const flowCode = url.searchParams.get('flowCode');
+        const fixture = JSON.parse(
+          readPreviewFixture(
+            period === '2021'
+              ? 'preview-87-chn-2021-854140-854143-m.json'
+              : 'preview-87-chn-2022-854140-854143-m.json',
+          ),
+        ) as { count: number; data: Record<string, unknown>[] };
+        return Response.json({
+          count: fixture.count,
+          data: fixture.data.map((r) => ({ ...r, flowCode })),
+        });
+      },
+    });
+    const reuseRes = await run({
+      reporter_code: 156,
+      period: ['2021', '2022'],
+      cmd_code: ['854140', '854143'],
+    });
+    expect(reuse.calls.getDA).toBe(0);
+    const reuseNotice = (reuseRes.structuredContent as { notice?: string }).notice ?? '';
+    expect(reuseNotice).toContain(
+      'HS 854143 is not listed in H5, used by reporter 156 for 2021. Search H5 with comtrade_search_commodities for the matching code.',
+    );
+    expect(reuseNotice).toContain(
+      'HS 854140 is not listed in H6, used by reporter 156 for 2022. Search H6 with comtrade_search_commodities for the matching code.',
+    );
+  });
+
+  it('keeps today text when code is listed in edition (090111) or catalog fails, and propagates caller cancellation (#89)', async () => {
+    const getda156 = readMetaFixture('getDA-C-A-HS-156-2021-2022.json');
+    stubRouted({
+      preview: () => Response.json({ count: 0, data: [] }),
+      getDA: () => new Response(getda156, { headers: { 'content-type': 'application/json' } }),
+    });
+    const listed = await run({
+      reporter_code: 156,
+      period: ['2022'],
+      cmd_code: ['090111'],
+    });
+    expect(listed.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'no_data',
+          recovery: { hint: expect.stringContaining('comtrade_get_data_availability') },
+        },
+      },
+    });
+
+    // Catalog failure degrades cleanly to default no_data
+    initComtradeReferenceService(mockConfig, mockStorage);
+    stubRouted({
+      preview: () => Response.json({ count: 0, data: [] }),
+      getDA: () => new Response(getda156, { headers: { 'content-type': 'application/json' } }),
+      failCatalog: 'H6.json',
+    });
+    const degraded = await run({
+      reporter_code: 156,
+      period: ['2022'],
+      cmd_code: ['854140'],
+    });
+    expect(degraded.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'no_data',
+          recovery: { hint: expect.stringContaining('comtrade_get_data_availability') },
+        },
+      },
+    });
+
+    // Caller cancellation propagates during catalog load
+    initComtradeDataService(mockConfig, mockStorage);
+    initComtradeReferenceService(mockConfig, mockStorage);
+    const started = Promise.withResolvers<void>();
+    stubRouted({
+      preview: () => Response.json({ count: 0, data: [] }),
+      getDA: () => new Response(getda156, { headers: { 'content-type': 'application/json' } }),
+      hangCatalog: true,
+      onCatalogStart: () => started.resolve(),
+    });
+    const controller = new AbortController();
+    const pending = runToolContract(
+      getTradeBalanceTool,
+      { reporter_code: 156, period: ['2022'], cmd_code: ['854140'] },
+      { context: { signal: controller.signal } },
+    );
+    // Advance past the 4s pacer gap between export and import preview calls so getDA + catalog load start.
+    await vi.advanceTimersByTimeAsync(4_100);
+    await started.promise;
+    controller.abort();
+    const cancelled = await pending;
+    expect(cancelled.isError).toBe(true);
+    expect(cancelled.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+  });
 });

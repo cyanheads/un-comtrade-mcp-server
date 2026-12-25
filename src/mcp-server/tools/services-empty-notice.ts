@@ -25,11 +25,14 @@ async function serviceCodeSchemes(
   signal: AbortSignal,
   deadlineAt: number,
 ): Promise<readonly EbScheme[] | undefined> {
+  signal.throwIfAborted();
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 0) return;
   // A timer rather than AbortSignal.timeout: it is cleared when the lookup settles.
   const budget = new AbortController();
   const timer = setTimeout(
     () => budget.abort(new DOMException('The call budget ran out.', 'TimeoutError')),
-    Math.max(0, deadlineAt - Date.now()),
+    remainingMs,
   );
   try {
     // The whole listing, matched by equality: the code never reaches the keyword scan.
@@ -49,10 +52,50 @@ async function serviceCodeSchemes(
 }
 
 /**
- * Why a services query returned no rows. A partner-only reporter code, or a partner code with a
- * reporter-valid counterpart, ends it with the code to query instead. Otherwise it explains a
- * converted series, names the requested code's EB scheme, and routes to availability under EB,
- * where each period shows the scheme it was reported in.
+ * EB scheme and availability guidance shared by empty services results and partial-series
+ * missing-period gaps. Loads at most the three cached static EB*.json scheme catalogs, bounded by
+ * `deadlineAt`, and issues no `preview` or `getDA` requests.
+ */
+export async function servicesSchemeNotice(
+  serviceCode: string | undefined,
+  classification: ServicesClassification,
+  signal: AbortSignal,
+  deadlineAt: number,
+): Promise<string> {
+  const sentences: string[] = [];
+  if (classification !== 'EB')
+    sentences.push(
+      `${classification} serves UN Comtrade's conversions from other schemes; rows reported in ${classification} itself are served under classification "EB".`,
+    );
+  const schemes = serviceCode ? await serviceCodeSchemes(serviceCode, signal, deadlineAt) : [];
+  if (schemes === undefined) {
+    sentences.push(
+      `The EB scheme catalogs did not load, so service code ${serviceCode} is not matched to a scheme.`,
+    );
+  } else if (schemes.length > 0) {
+    const listed = `Service code ${serviceCode} belongs to ${schemes.join(' and ')}`;
+    sentences.push(
+      classification === 'EB'
+        ? `${listed}; EB serves each reporter-period in the scheme it was reported in, so a period reported in another scheme has no rows for this code.`
+        : `${listed}.`,
+    );
+  }
+  sentences.push(AVAILABILITY_ROUTE);
+  // EB10S has no converted series, so only EB10 and EB02 are levers.
+  const converted = schemes?.filter((scheme) => scheme !== 'EB10S') ?? [];
+  if (classification === 'EB' && converted.length > 0) {
+    sentences.push(
+      `Set classification to ${converted.map((scheme) => `"${scheme}"`).join(' or ')} for UN Comtrade's converted series.`,
+    );
+  }
+  return sentences.join(' ');
+}
+
+/**
+ * Why a services query returned no rows. A partner-only or out-of-period reporter code, or a
+ * partner code with a valid counterpart for `servedPeriods`, ends it with the code to query
+ * instead. Otherwise it explains a converted series, names the requested code's EB scheme, and
+ * routes to availability under EB, where each period shows the scheme it was reported in.
  */
 export async function servicesEmptyNotice(
   input: {
@@ -76,34 +119,12 @@ export async function servicesEmptyNotice(
     input.reporter_code,
     input.partner_code,
     'S',
+    servedPeriods,
   );
   sentences.push(...counterparts);
   if (counterparts.length > 0 && !taiwanPartner) return sentences.join(' ');
-  if (classification !== 'EB')
-    sentences.push(
-      `${classification} serves UN Comtrade's conversions from other schemes; rows reported in ${classification} itself are served under classification "EB".`,
-    );
-  const code = input.service_code;
-  const schemes = code ? await serviceCodeSchemes(code, signal, deadlineAt) : [];
-  if (schemes === undefined) {
-    sentences.push(
-      `The EB scheme catalogs did not load, so service code ${code} is not matched to a scheme.`,
-    );
-  } else if (schemes.length > 0) {
-    const listed = `Service code ${code} belongs to ${schemes.join(' and ')}`;
-    sentences.push(
-      classification === 'EB'
-        ? `${listed}; EB serves each reporter-period in the scheme it was reported in, so a period reported in another scheme has no rows for this code.`
-        : `${listed}.`,
-    );
-  }
-  sentences.push(AVAILABILITY_ROUTE);
-  // EB10S has no converted series, so only EB10 and EB02 are levers.
-  const converted = schemes?.filter((scheme) => scheme !== 'EB10S') ?? [];
-  if (classification === 'EB' && converted.length > 0) {
-    sentences.push(
-      `Set classification to ${converted.map((scheme) => `"${scheme}"`).join(' or ')} for UN Comtrade's converted series.`,
-    );
-  }
+  sentences.push(
+    await servicesSchemeNotice(input.service_code, classification, signal, deadlineAt),
+  );
   return sentences.join(' ');
 }

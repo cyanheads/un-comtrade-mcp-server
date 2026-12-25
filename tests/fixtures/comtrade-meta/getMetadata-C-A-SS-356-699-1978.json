@@ -1,0 +1,38 @@
+{
+  "elapsedTime": "0.03 secs",
+  "count": 1,
+  "data": [
+    {
+      "reporterCode": 699,
+      "period": 1978,
+      "typeCode": "C",
+      "freqCode": "A",
+      "datasetCode": 20699197801112100,
+      "notes": [
+        {
+          "datasetCode": 20699197801112100,
+          "typeCode": "C",
+          "freqCode": "A",
+          "period": 1978,
+          "reporterCode": 699,
+          "reporterDescription": "India",
+          "currency": "INR",
+          "importConvFactor": "0.1222",
+          "exportConvFactor": "0.12224",
+          "tradeSystem": "General",
+          "classificationCode": "S2",
+          "importValuation": "CIF",
+          "exportValuation": "FOB",
+          "importPartnerCountry": "Consignment",
+          "exportPartnerCountry": "Last Known Destination",
+          "importPartner2Country": "N/A",
+          "exportPartner2Country": "N/A",
+          "publicationNote": "N/A",
+          "publicationDate": "2003-04-09T00:00:00",
+          "publicationDateShort": "2003-04-09"
+        }
+      ]
+    }
+  ],
+  "error": ""
+}

@@ -14,7 +14,10 @@ import {
   servicesClassificationSchema,
 } from '@/mcp-server/tools/comtrade-input.js';
 import { mixedPartnerBreakdownNotice } from '@/mcp-server/tools/reporter-notice.js';
-import { servicesEmptyNotice } from '@/mcp-server/tools/services-empty-notice.js';
+import {
+  servicesEmptyNotice,
+  servicesSchemeNotice,
+} from '@/mcp-server/tools/services-empty-notice.js';
 import {
   observeExpandedTradeBatch,
   tradeBatchArray,
@@ -55,7 +58,18 @@ const ServicesFlowRecordSchema = z
     cmdDesc: z.string().describe('Service category description.'),
     period: z.string().describe('Annual period YYYY.'),
     primaryValue: z.number().optional().describe('Trade value in USD.'),
-    isReported: z.boolean().optional().describe('True if directly reported; false if estimated.'),
+    isReported: z
+      .boolean()
+      .optional()
+      .describe(
+        "UN Comtrade's isReported flag. false does not mean estimated: with isAggregate: true it is a sum of more detailed records; false with isAggregate: false also occurs (mostly in older data) and UN Comtrade does not say why. isQtyEstimated and isNetWgtEstimated mark estimates.",
+      ),
+    isAggregate: z
+      .boolean()
+      .optional()
+      .describe(
+        'Whether UN Comtrade summed this row from more detailed records, absent when not supplied.',
+      ),
   })
   .describe('A single services trade flow record.');
 
@@ -167,11 +181,17 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
       .describe(
         'Periods not served: past the period cap (8 keyless, 12 authenticated) or whose requests were rate limited, failed on a UN Comtrade server error or network failure, or ran out of time; query them separately.',
       ),
+    periodsWithoutRecords: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Completed periods with no services records when other completed periods returned rows. Omitted when truncated or when every completed period has no records.',
+      ),
     notice: z
       .string()
       .optional()
       .describe(
-        'World overlap warnings, period failures, and guidance for empty results, including EB scheme coverage, ISO-3 counterpart codes, or partner_code 158 for Taiwan services.',
+        'World overlap warnings, period failures, and guidance for empty results or missing periods, including EB scheme coverage, ISO-3 counterpart codes, or partner_code 158 for Taiwan services.',
       ),
   },
 
@@ -180,6 +200,9 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
     unservedPeriods: {
       render: (periods) =>
         periods ? `**Unserved periods:** ${periods.join(', ')}. Query them separately.` : '',
+    },
+    periodsWithoutRecords: {
+      render: (periods) => (periods ? `**Periods without records:** ${periods.join(', ')}.` : ''),
     },
   },
   async handler(input, ctx) {
@@ -226,16 +249,22 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
     const notices = result.failedPeriods ? [describePeriodFailures(result.failedPeriods)] : [];
     const mixedBreakdown = mixedPartnerBreakdownNotice(input.partner_code, result.records);
     if (mixedBreakdown) notices.push(mixedBreakdown);
+    const completedPeriods = periods.filter((period) => !failed.has(period));
     if (result.records.length === 0) {
       notices.push(
-        await servicesEmptyNotice(
-          input,
-          classification,
-          periods.filter((period) => !failed.has(period)),
-          ctx.signal,
-          deadlineAt,
-        ),
+        await servicesEmptyNotice(input, classification, completedPeriods, ctx.signal, deadlineAt),
       );
+    } else if (!result.truncated) {
+      const answeredPeriods = new Set(result.records.map((record) => record.period));
+      const periodsWithoutRecords = completedPeriods.filter(
+        (period) => !answeredPeriods.has(period),
+      );
+      if (periodsWithoutRecords.length > 0) {
+        ctx.enrich({ periodsWithoutRecords });
+        notices.push(
+          await servicesSchemeNotice(input.service_code, classification, ctx.signal, deadlineAt),
+        );
+      }
     }
     ctx.signal.throwIfAborted();
     const page = tradePage(

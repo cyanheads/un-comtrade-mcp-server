@@ -3,6 +3,8 @@
  * @module tests/tools/get-services-trade.tool.test
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,6 +20,9 @@ import {
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
 import { readTradeTable } from '../fixtures/read-trade-table.js';
+
+const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
+const readPreviewFixture = (name: string) => readFileSync(join(PREVIEW_FIXTURES, name), 'utf8');
 
 const mockConfig = {} as Parameters<typeof initComtradeDataService>[0];
 const mockStorage = {} as Parameters<typeof initComtradeDataService>[1];
@@ -38,6 +43,7 @@ const EB_ROWS: EbRow[] = [
   { id: '200', text: 'Total EBOPS 2002/2010 Services', parent: '#' },
   { id: '3', text: '3 Transport', parent: 'TOTAL' },
   { id: '3.1', text: '3.1 Sea transport', parent: '3' },
+  { id: '4', text: '4 Travel', parent: 'TOTAL' },
   { id: '7', text: '7 Financial services', parent: 'TOTAL' },
   { id: '205', text: '1. Transportation', parent: '200' },
   { id: '260', text: '6. Financial services', parent: '200' },
@@ -52,6 +58,7 @@ const SCHEME_FILES: Record<string, EbRow[]> = {
     { id: '200', text: 'Total EBOPS 2010 Services', parent: '#' },
     { id: '3', text: '3 Transport', parent: '200' },
     { id: '3.1', text: '3.1 Sea transport', parent: '3' },
+    { id: '4', text: '4 Travel', parent: '200' },
     { id: '7', text: '7 Financial services', parent: '200' },
   ],
   'EB10S.json': [
@@ -360,9 +367,22 @@ describe('getServicesTradeTool', () => {
         name: 'Metropolitan France',
         suggestedReporterCode: 251,
         suggestionBasis: 'iso3',
+        suggestedReporterName: 'France',
       },
       sentence:
-        'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 shares its ISO-3 identity. Retry with reporter_code 251.',
+        'Reporter 250 (Metropolitan France) is a partner-only code in UN Comtrade reference data; reporter 251 (France) shares its ISO-3 identity. Retry with reporter_code 251.',
+    },
+    {
+      reporter_code: 356,
+      status: {
+        referenceStatus: 'reporter',
+        name: 'India (...1974)',
+        suggestedReporterCode: 699,
+        suggestionBasis: 'iso3',
+        suggestedReporterName: 'India',
+      },
+      sentence:
+        'Reporter 356 (India (...1974)) is not valid for the requested period in UN Comtrade reference data; reporter 699 (India) shares its ISO-3 identity. Retry with reporter_code 699.',
     },
     {
       reporter_code: 158,
@@ -390,10 +410,11 @@ describe('getServicesTradeTool', () => {
     'ends the empty notice for reporter $reporter_code with its reference status',
     async ({ reporter_code, status, sentence }) => {
       // Keyed by code: the tool also classifies partner_code 0, which has no counterpart.
-      vi.spyOn(ComtradeReferenceService.prototype, 'getReporterStatus').mockImplementation(
-        (code) =>
+      const lookup = vi
+        .spyOn(ComtradeReferenceService.prototype, 'getReporterStatus')
+        .mockImplementation((code) =>
           code === reporter_code ? status : { referenceStatus: 'partner_only', name: 'World' },
-      );
+        );
       fetchMock.mockResolvedValue({ records: [], totalCount: 0, truncated: false });
       const result = await runToolContract(getServicesTradeTool, {
         reporter_code,
@@ -402,6 +423,7 @@ describe('getServicesTradeTool', () => {
         partner_code: 0,
         service_code: '7',
       });
+      expect(lookup).toHaveBeenCalledWith(reporter_code, ['2022'], 'reporter');
       const expected = `No services trade records found for reporter ${reporter_code}, flow=X, periods=[2022]. ${sentence}`;
       expect(fetchMock).toHaveBeenCalledWith(
         expect.objectContaining({ reporterCode: reporter_code }),
@@ -418,6 +440,8 @@ describe('getServicesTradeTool', () => {
       referenceStatus: 'partner_only',
       name: 'Metropolitan France',
       suggestedReporterCode: 251,
+      suggestionBasis: 'iso3',
+      suggestedReporterName: 'France',
     });
     fetchMock.mockResolvedValue({
       records: [{ ...SERVICES_RECORD, reporterCode: 250 }],
@@ -500,8 +524,8 @@ describe('getServicesTradeTool', () => {
     });
     const ctx = createMockContext({ errors: getServicesTradeTool.errors });
     let settled = false;
-    const run = getServicesTradeTool
-      .handler(
+    const run = Promise.resolve(
+      getServicesTradeTool.handler(
         getServicesTradeTool.input.parse({
           reporter_code: 276,
           flow_code: 'X',
@@ -509,10 +533,10 @@ describe('getServicesTradeTool', () => {
           service_code: '7',
         }),
         ctx,
-      )
-      .finally(() => {
-        settled = true;
-      });
+      ),
+    ).finally(() => {
+      settled = true;
+    });
     await vi.advanceTimersByTimeAsync(1_999);
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
@@ -534,14 +558,16 @@ describe('getServicesTradeTool', () => {
       errors: getServicesTradeTool.errors,
       signal: controller.signal,
     });
-    const run = getServicesTradeTool.handler(
-      getServicesTradeTool.input.parse({
-        reporter_code: 276,
-        flow_code: 'X',
-        period: ['2022'],
-        service_code: '7',
-      }),
-      ctx,
+    const run = Promise.resolve(
+      getServicesTradeTool.handler(
+        getServicesTradeTool.input.parse({
+          reporter_code: 276,
+          flow_code: 'X',
+          period: ['2022'],
+          service_code: '7',
+        }),
+        ctx,
+      ),
     );
     const outcome = run.then(
       () => 'resolved',
@@ -687,7 +713,7 @@ describe('getServicesTradeTool', () => {
       truncated: false,
     };
     const blocks = getServicesTradeTool.format!(output);
-    expect(blocks[0].type).toBe('text');
+    expect(blocks[0]?.type).toBe('text');
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('840');
     expect(text).toContain('0');
@@ -898,4 +924,238 @@ describe('getServicesTradeTool on the keyless data service', () => {
       );
     },
   );
+
+  it('exposes isAggregate on both surfaces, hoists uniform values, and accurately describes isReported (#90)', async () => {
+    const shape = getServicesTradeTool.output.shape.records.element.shape;
+    expect(shape.isReported.description).toContain('false does not mean estimated');
+    expect(shape.isReported.description).toContain('isAggregate: true');
+    expect(shape.isReported.description).toContain('isQtyEstimated');
+    expect(shape.isReported.description).toContain('isNetWgtEstimated');
+    expect(shape.isAggregate.description).toBeTruthy();
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname !== 'comtradeapi.un.org' || url.pathname !== '/public/v1/preview/S/A/EB')
+        throw new Error(`Unexpected fetch ${url.pathname}`);
+      return new Response(readPreviewFixture('preview-90-usa-services-2022-all-x.json'), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    const run = runToolContract(getServicesTradeTool, {
+      reporter_code: 842,
+      flow_code: 'X',
+      period: ['2022'],
+      partner_code: 0,
+    });
+    await vi.runAllTimersAsync();
+    const result = await run;
+    const records = getServicesTradeTool.output.parse(result.structuredContent).records;
+    expect(records).toHaveLength(16);
+    expect(records.every((r) => r.isReported === true && r.isAggregate === false)).toBe(true);
+    const text = textOf(result);
+    expect(text).toContain('isAggregate `false`');
+    expect(readTradeTable(text)).toEqual(records);
+  });
+
+  it('reports periodsWithoutRecords and EB scheme notice for Thailand 2009-2010 code 4 with 0 extra preview/getDA calls (#87 repro 3)', async () => {
+    seedReferenceService();
+    const previewCalls: string[] = [];
+    const catalogCalls: string[] = [];
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/public/v1/preview/S/A/EB') {
+        const period = url.searchParams.get('period') ?? '';
+        previewCalls.push(period);
+        return new Response(
+          readPreviewFixture(
+            period === '2009'
+              ? 'preview-87-tha-services-2009-4-x.json'
+              : 'preview-87-tha-services-2010-4-x.json',
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (isSchemeCatalog(input)) {
+        const file = url.pathname.split('/').at(-1) ?? '';
+        catalogCalls.push(file);
+        return Response.json({ results: SCHEME_FILES[file] });
+      }
+      throw new Error(`Unexpected fetch ${url.pathname}`);
+    });
+    const run = runToolContract(getServicesTradeTool, {
+      reporter_code: 764,
+      flow_code: 'X',
+      service_code: '4',
+      partner_code: 0,
+      period: ['2009', '2010'],
+    });
+    await vi.runAllTimersAsync();
+    const result = await run;
+    expect(result.isError).not.toBe(true);
+    const expectedNotice = `Service code 4 belongs to EB10; ${EB_SCHEME_EFFECT} ${AVAILABILITY_ROUTE} Set classification to "EB10" for UN Comtrade's converted series.`;
+    expect(result.structuredContent).toMatchObject({
+      periodsWithoutRecords: ['2009'],
+      notice: expectedNotice,
+    });
+    const text = textOf(result);
+    expect(text).toContain('**Periods without records:** 2009.');
+    expect(text).toContain(`> ${expectedNotice}`);
+    expect(previewCalls).toEqual(['2009', '2010']);
+    expect(catalogCalls).toHaveLength(3);
+  });
+
+  it('handles periodsWithoutRecords boundaries: omitted service_code, EB10 conversion, truncated, all-empty, zero-value, and expired deadline (#87)', async () => {
+    seedReferenceService();
+    // 1. Omitted service_code: 0 catalog fetches, availability route only
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname !== '/public/v1/preview/S/A/EB')
+        throw new Error(`Unexpected fetch ${url.pathname}`);
+      const period = url.searchParams.get('period') ?? '';
+      return Response.json({
+        count: period === '2010' ? 1 : 0,
+        data:
+          period === '2010'
+            ? [
+                {
+                  reporterCode: 764,
+                  partnerCode: 0,
+                  flowCode: 'X',
+                  cmdCode: '4',
+                  period: '2010',
+                  primaryValue: 0,
+                },
+              ]
+            : [],
+      });
+    });
+    const omittedCodeRun = runToolContract(getServicesTradeTool, {
+      reporter_code: 764,
+      flow_code: 'X',
+      partner_code: 0,
+      period: ['2009', '2010'],
+    });
+    await vi.runAllTimersAsync();
+    const omittedCode = await omittedCodeRun;
+    expect(omittedCode.structuredContent).toMatchObject({
+      periodsWithoutRecords: ['2009'],
+      notice: AVAILABILITY_ROUTE,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 2. Truncated suppresses periodsWithoutRecords
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const period = url.searchParams.get('period') ?? '';
+      return Response.json({
+        count: period === '2010' ? 500 : 0,
+        data:
+          period === '2010'
+            ? [{ reporterCode: 764, partnerCode: 0, flowCode: 'X', cmdCode: '4', period: '2010' }]
+            : [],
+      });
+    });
+    const truncatedRun = runToolContract(getServicesTradeTool, {
+      reporter_code: 764,
+      flow_code: 'X',
+      partner_code: 0,
+      period: ['2009', '2010'],
+    });
+    await vi.runAllTimersAsync();
+    const truncated = await truncatedRun;
+    expect(truncated.structuredContent).not.toHaveProperty('periodsWithoutRecords');
+    expect(textOf(truncated)).not.toContain('**Periods without records:**');
+
+    // 3. All-empty suppresses periodsWithoutRecords
+    fetchMock.mockImplementation(async () => Response.json({ count: 0, data: [] }));
+    const emptyRun = runToolContract(getServicesTradeTool, {
+      reporter_code: 764,
+      flow_code: 'X',
+      partner_code: 0,
+      period: ['2009', '2010'],
+    });
+    await vi.runAllTimersAsync();
+    const empty = await emptyRun;
+    expect(empty.structuredContent).not.toHaveProperty('periodsWithoutRecords');
+    expect(textOf(empty)).not.toContain('**Periods without records:**');
+
+    // 4. Exhausted call deadline starts 0 scheme catalog fetches
+    const start = Date.now();
+    const catalogStarts: string[] = [];
+    vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockImplementation(async () => {
+      vi.setSystemTime(start + 52_000);
+      return {
+        records: [{ ...SERVICES_RECORD, reporterCode: 764, cmdCode: '4', period: '2010' }],
+        totalCount: 1,
+        truncated: false,
+      };
+    });
+    fetchMock.mockImplementation(async (input) => {
+      catalogStarts.push(String(input));
+      return Response.json({ results: [] });
+    });
+    const expired = await runToolContract(getServicesTradeTool, {
+      reporter_code: 764,
+      flow_code: 'X',
+      service_code: '4',
+      partner_code: 0,
+      period: ['2009', '2010'],
+    });
+    expect(catalogStarts).toEqual([]);
+    expect(expired.structuredContent).toMatchObject({
+      periodsWithoutRecords: ['2009'],
+      notice: `The EB scheme catalogs did not load, so service code 4 is not matched to a scheme. ${AVAILABILITY_ROUTE}`,
+    });
+
+    // 5. EB10 converted series with missing period explains EB10 vs EB
+    vi.restoreAllMocks();
+    seedReferenceService();
+    fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/public/v1/preview/S/A/EB10') {
+        const period = url.searchParams.get('period') ?? '';
+        return Response.json({
+          count: period === '2009' ? 1 : 0,
+          data:
+            period === '2009'
+              ? [
+                  {
+                    reporterCode: 764,
+                    partnerCode: 0,
+                    flowCode: 'X',
+                    cmdCode: '4',
+                    period: '2009',
+                    classificationCode: 'EB10',
+                    isOriginalClassification: false,
+                    primaryValue: 100,
+                  },
+                ]
+              : [],
+        });
+      }
+      if (isSchemeCatalog(input)) {
+        const file = url.pathname.split('/').at(-1) ?? '';
+        return Response.json({ results: SCHEME_FILES[file] });
+      }
+      throw new Error(`Unexpected fetch ${url.pathname}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const eb10Run = runToolContract(getServicesTradeTool, {
+      reporter_code: 764,
+      flow_code: 'X',
+      service_code: '4',
+      partner_code: 0,
+      classification: 'EB10',
+      period: ['2009', '2010'],
+    });
+    await vi.runAllTimersAsync();
+    const eb10 = await eb10Run;
+    expect(eb10.structuredContent).toMatchObject({
+      periodsWithoutRecords: ['2010'],
+      notice: `EB10 serves UN Comtrade's conversions from other schemes; rows reported in EB10 itself are served under classification "EB". Service code 4 belongs to EB10. ${AVAILABILITY_ROUTE}`,
+    });
+    expect(textOf(eb10)).toContain('**Periods without records:** 2010.');
+  });
 });
