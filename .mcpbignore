@@ -25,6 +25,7 @@
 /logs/
 /.cache/
 /.scratchpad/
+/.tsbuildinfo*
 /Dockerfile
 /bun.lock
 /bunfig.toml

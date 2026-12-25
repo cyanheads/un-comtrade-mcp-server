@@ -40,6 +40,7 @@ await createApp({
    * `stateful` — is no longer what an unconfigured host falls back to.
    */
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     lookupCountriesTool,
     searchCommoditiesTool,
