@@ -1,6 +1,6 @@
 # un-comtrade-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 08:21:22
+Generated on: 2026-12-25 10:25:16
 
 ```text
 un-comtrade-mcp-server/
@@ -169,6 +169,7 @@ un-comtrade-mcp-server/
 │   │       │   └── search-commodities.tool.ts
 │   │       ├── commodity-coverage.ts
 │   │       ├── comtrade-input.ts
+│   │       ├── hs-edition-notice.ts
 │   │       ├── reporter-notice.ts
 │   │       ├── services-empty-notice.ts
 │   │       ├── trade-batch-input.ts
@@ -191,6 +192,37 @@ un-comtrade-mcp-server/
 │   │   ├── server-startup.test.ts
 │   │   └── session-mode.test.ts
 │   ├── fixtures/
+│   │   ├── comtrade-meta/
+│   │   │   ├── getDA-C-A-B4-414-1996.json
+│   │   │   ├── getDA-C-A-HS-152-156-2019-2023.json
+│   │   │   ├── getDA-C-A-HS-152-32-156-704-2025.json
+│   │   │   ├── getDA-C-A-HS-156-2021-2022.json
+│   │   │   ├── getDA-C-A-HS-156-842-704-2021-2022-2024.json
+│   │   │   ├── getDA-C-A-HS-2021.json
+│   │   │   ├── getDA-C-A-HS-2022.json
+│   │   │   ├── getDA-C-M-HS-156-842-202201-202202.json
+│   │   │   ├── getDA-S-A-EB-842-2012.json
+│   │   │   ├── getMetadata-C-A-B4-414-1996.json
+│   │   │   ├── getMetadata-C-A-HS-152-156-2019-2023.json
+│   │   │   ├── getMetadata-C-A-SS-356-699-1978.json
+│   │   │   ├── getMetadata-C-A-SS-414-1996.json
+│   │   │   └── getMetadata-S-A-EB-842-2012.json
+│   │   ├── comtrade-preview/
+│   │   │   ├── preview-87-chn-2021-854140-854143-m.json
+│   │   │   ├── preview-87-chn-2021-854140-x.json
+│   │   │   ├── preview-87-chn-2022-854140-854143-m.json
+│   │   │   ├── preview-87-chn-2022-854140-x.json
+│   │   │   ├── preview-87-tha-services-2009-4-x.json
+│   │   │   ├── preview-87-tha-services-2010-4-x.json
+│   │   │   ├── preview-87-usa-vnm-2023-total-x.json
+│   │   │   ├── preview-87-usa-vnm-2024-total-x.json
+│   │   │   ├── preview-88-top-partners-chn-2022-854143-x.json
+│   │   │   ├── preview-88-top-reporters-2021-854143-x.json
+│   │   │   ├── preview-88-top-reporters-2022-010119-x.json
+│   │   │   ├── preview-88-top-reporters-2022-854143-x.json
+│   │   │   ├── preview-90-dza-2000-270900-x.json
+│   │   │   ├── preview-90-usa-chn-2023-8541-and-subheadings-m.json
+│   │   │   └── preview-90-usa-services-2022-all-x.json
 │   │   ├── comtrade-world-ag2.json
 │   │   └── read-trade-table.ts
 │   ├── mcp-server/
@@ -247,6 +279,7 @@ un-comtrade-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

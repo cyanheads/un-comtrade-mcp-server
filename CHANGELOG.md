@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-12-25
+
+Add reporting-basis metadata, multi-reporter availability, World services coverage, period and HS edition gap checks, period-aware area hints, and folded search.
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-11-28
 
 Query BEC trade and report values with their coverage.
