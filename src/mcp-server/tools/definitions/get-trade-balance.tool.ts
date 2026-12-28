@@ -5,11 +5,11 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { selectorPolicy } from '@/config/tool-input.js';
 import {
   cmdCodesWithoutRecordsSchema,
   commodityCoverage,
   missingSelectors,
-  missingSelectorsByPeriod,
   renderCmdCodesWithoutRecords,
   selectorLevel,
 } from '@/mcp-server/tools/commodity-coverage.js';
@@ -23,28 +23,42 @@ import {
   periodsMatchFrequency,
   resolveFrequency,
   tradeClassificationSchema,
+  tradePartnerSchema,
 } from '@/mcp-server/tools/comtrade-input.js';
+import { observeExpandedSelectors } from '@/mcp-server/tools/expanded-selectors.js';
 import {
   diagnoseHsEditionMismatches,
   type MissingHsSlice,
 } from '@/mcp-server/tools/hs-edition-notice.js';
 import {
+  missingPartners,
+  partnerCoverageSchema,
+  partnerCoverageTrailer,
+} from '@/mcp-server/tools/partner-notice.js';
+import {
+  mixedPartnerBreakdownNotice,
   partnerCounterpartNotice,
+  periodAreaFields,
+  periodCounterparts,
   reporterCounterpartNotice,
 } from '@/mcp-server/tools/reporter-notice.js';
 import {
   observeExpandedTradeBatch,
+  selectAreas,
+  selectPeriods,
   tradeBatchArray,
 } from '@/mcp-server/tools/trade-batch-input.js';
 import { sumUsd, tradeNumberFormat } from '@/mcp-server/tools/trade-values.js';
 import {
   describePeriodFailures,
   getComtradeDataService,
+  malformedResponse,
   periodFailureError,
   periodFailuresOf,
   TRADE_DATA_DEADLINE_MS,
   type TradeQueryResult,
 } from '@/services/comtrade-data/comtrade-data-service.js';
+import type { TradeDataParams, TradeFlowRecord } from '@/services/comtrade-data/types.js';
 import { getComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
 
 /**
@@ -93,10 +107,62 @@ function unknownValueNote(label: string, flow: FlowValues | undefined): string |
     : `${label} sum includes known values only.`;
 }
 
+/** Share one deadline and preserve failure precedence across both sides of a balance. */
+async function fetchBalanceFlows(
+  commonParams: Omit<TradeDataParams, 'flowCode'>,
+  requests: 1 | 2,
+  caller: AbortSignal,
+  deadlineAt: number,
+) {
+  const svc = getComtradeDataService();
+  if (requests === 1) {
+    const result = await svc.fetchTradeData(
+      { ...commonParams, flowCode: 'M,X', breakdownMode: 'classic' },
+      caller,
+      deadlineAt,
+    );
+    return {
+      exportResult: { ...result, records: result.records.filter((r) => r.flowCode === 'X') },
+      importResult: { ...result, records: result.records.filter((r) => r.flowCode === 'M') },
+      failures: result.failedPeriods ?? [],
+    };
+  }
+  // Cancel the sibling on a terminal error. Let transient failures settle so both can be ranked.
+  const stop = new AbortController();
+  const signal = AbortSignal.any([caller, stop.signal]);
+  const fetchFlow = (flowCode: 'X' | 'M'): Promise<TradeQueryResult> =>
+    svc.fetchTradeData({ ...commonParams, flowCode }, signal, deadlineAt).catch((error) => {
+      if (!periodFailuresOf(error)) stop.abort(error);
+      throw error;
+    });
+  const outcomes = await Promise.allSettled([fetchFlow('X'), fetchFlow('M')]);
+  if (stop.signal.aborted) throw stop.signal.reason;
+  const [exports, imports] = outcomes;
+  const failures = outcomes.flatMap((outcome) =>
+    outcome.status === 'rejected'
+      ? (periodFailuresOf(outcome.reason) ?? [])
+      : (outcome.value.failedPeriods ?? []),
+  );
+  if (exports.status === 'rejected' || imports.status === 'rejected')
+    throw periodFailureError(failures);
+  return { exportResult: exports.value, importResult: imports.value, failures };
+}
+
+const balanceSelectionTrailer = {
+  unservedPeriods: {
+    render: (periods: string[] | undefined) =>
+      periods ? `**Unserved periods:** ${periods.join(', ')}. Query them separately.` : '',
+  },
+  unservedCmdCodes: {
+    render: (codes: string[] | undefined) =>
+      codes ? `**Unserved commodity codes:** ${codes.join(', ')}. Query them separately.` : '',
+  },
+};
+
 export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
   title: 'Get Trade Balance',
   description:
-    'Compute the trade balance for a country over one or more periods — total exports minus total imports — with an optional HS, SITC or BEC commodity filter whose codes must not overlap. Keyless preview makes two requests per served period, at least 4 seconds apart; authenticated calls batch periods. Returns sums of known export and import values per period. The signed balance (USD) and coverage ratio (exports / imports) require uncapped results and known values for both flows. Note: mirror asymmetry is common — the same flow may be recorded differently by the partner. Uses comtrade_lookup_countries to resolve reporter codes.',
+    'Compute exports minus imports per partner and period with optional nonoverlapping HS, SITC or BEC codes. Keyless preview serves 8 periods when both flows together are guaranteed below 500 rows, otherwise 4 with separate requests. Starts are at least 4 seconds apart. Authenticated calls batch 12 periods per flow. Sums include known values only. The balance (USD) and coverage ratio (exports / imports) require uncapped results and known values for both flows. Mirror flows may differ. Use comtrade_lookup_countries to resolve codes.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z
@@ -104,15 +170,15 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
       reporter_code: m49Schema.describe(
         'M49 numeric code of the reporting country (0–999). A partner-only code (0 World, 250 Metropolitan France, 158 Taiwan, Province of China) with no data fails with partner_only_reporter, naming the code to query instead when one exists: 251 shares the ISO-3 identity of 250, and UN Comtrade publishes the trade of 158 under 490 (Other Asia, nes).',
       ),
-      partner_code: m49Schema
+      partner_code: tradePartnerSchema
         .default(0)
         .describe(
-          'M49 partner code (0–999); defaults to World (0). The balance uses the reporter’s values. A partner code with a reporter-valid counterpart (840 → 842, 158 → 490) that returns no data fails with no_data naming that counterpart.',
+          `M49 partner code (0–999), default World (0).${selectorPolicy === true ? ' A list returns separate period entries for each of the first 20 distinct partners, even for a singleton list. See unservedPartners for the rest. Do not add World to other partners.' : ''} The balance uses the reporter’s values. When no data is found, no_data names available counterparts (840 → 842, 158 → 490).`,
         ),
       period: tradeBatchArray(
         z.array(periodSchema).min(1),
         'period',
-        'Periods, all annual (YYYY) or all monthly (YYYYMM); mixed lengths are rejected. Serves the first 4 distinct periods keyless (12 with authenticated access); the rest, and any period whose export or import request is rate limited, hits a UN Comtrade server error or network failure, or runs out of time, are listed in unservedPeriods.',
+        'Periods, all annual (YYYY) or all monthly (YYYYMM). Serves 8 distinct periods keyless when both flows fit below 500 rows, 4 when split, or 12 authenticated. Later periods and any period with a failed request appear in unservedPeriods.',
       ),
       cmd_code: tradeBatchArray(
         z.array(codeSchema),
@@ -144,6 +210,17 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         z
           .object({
             period: z.string().describe('Period (YYYY or YYYYMM).'),
+            ...periodAreaFields,
+            partnerCode: z
+              .number()
+              .optional()
+              .describe(
+                'M49 partner code, present for list input only. A different code returned by UN Comtrade is listed separately with a notice.',
+              ),
+            partnerDesc: z
+              .string()
+              .optional()
+              .describe('Partner name or code, present for list input only.'),
             exportsUsd: z
               .number()
               .optional()
@@ -180,9 +257,13 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
       .describe('Balance computation per period.'),
     reporterCode: z.number().describe('M49 reporter code used.'),
     reporterDesc: z.string().describe('Reporter country name.'),
-    partnerCode: z.number().describe('M49 partner code used.'),
+    partnerCode: z
+      .number()
+      .optional()
+      .describe('M49 partner code returned by UN Comtrade for scalar or omitted input.'),
     partnerDesc: z
       .string()
+      .optional()
       .describe(
         'Partner name supplied by the returned records, or its numeric code when unavailable.',
       ),
@@ -202,11 +283,12 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
   }),
 
   enrichment: {
+    ...partnerCoverageSchema,
     notice: z
       .string()
       .optional()
       .describe(
-        'Period failures, periods without export or import data, possible incompleteness at the preview cap, and commodity edition guidance for missing selectors.',
+        'Period failures, missing flows, preview caps, differences between requested and returned area codes, and commodity edition guidance.',
       ),
     referenceNotice: z
       .string()
@@ -216,7 +298,7 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
       .array(z.string())
       .optional()
       .describe(
-        'Periods not served: past the period cap (4 keyless, 12 authenticated) or whose export or import request was rate limited, hit a UN Comtrade server error or network failure, or ran out of time; query them separately.',
+        'Periods beyond the cap (8 keyless when combined, 4 keyless when split, 12 authenticated) or with a request that was rate limited, failed on a server or network error, or ran out of time. Query them separately.',
       ),
     unservedCmdCodes: z
       .array(z.string())
@@ -303,18 +385,17 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
   ],
 
   enrichmentTrailer: {
-    unservedPeriods: {
-      render: (periods) =>
-        periods ? `**Unserved periods:** ${periods.join(', ')}. Query them separately.` : '',
-    },
-    unservedCmdCodes: {
-      render: (codes) =>
-        codes ? `**Unserved commodity codes:** ${codes.join(', ')}. Query them separately.` : '',
-    },
+    ...partnerCoverageTrailer,
+    ...balanceSelectionTrailer,
     cmdCodesWithoutRecords: { render: renderCmdCodesWithoutRecords },
   },
   async handler(input, ctx) {
     observeExpandedTradeBatch(input, ctx, 'comtrade_get_trade_balance');
+    if (Array.isArray(input.partner_code))
+      observeExpandedSelectors(ctx, 'comtrade_get_trade_balance');
+    const { served: partners, unserved } = selectAreas(input.partner_code);
+    if (unserved.length) ctx.enrich({ unservedPartners: unserved });
+    const partnerList = Array.isArray(partners) ? partners : [partners];
     const bec =
       input.classification === 'B4' || input.classification === 'B5'
         ? input.classification
@@ -335,57 +416,36 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         `cmd_code entries ${overlap[0]} and ${overlap[1]} overlap, so the balance would count their shared trade twice.`,
       );
     const codes = requestedCodes.slice(0, 20);
-    if (requestedCodes.length > 20) ctx.enrich({ unservedCmdCodes: requestedCodes.slice(20) });
+    const unservedCmdCodes = requestedCodes.slice(20);
+    if (unservedCmdCodes.length) ctx.enrich({ unservedCmdCodes });
 
     const svc = getComtradeDataService();
-    const periodCap = svc.periodsPerCall(2);
-    // Repeats are dropped before the cap, so they take no slot and a served period is never listed unserved.
-    const requestedPeriods = [...new Set(input.period)];
-    const servedPeriods = requestedPeriods.slice(0, periodCap);
-    const periodStr = servedPeriods.join(',');
-    const cmdCode = codes.length > 0 ? codes.join(',') : 'TOTAL';
+    const requests = svc.balanceRequestsPerPeriod(input.classification, codes, partnerList.length);
+    const batch = selectPeriods(input.period, svc.periodsPerCall(requests));
+    const { served: servedPeriods } = batch;
+    const selectors = codes.length > 0 ? codes : ['TOTAL'];
+    const cmdCode = selectors.join(',');
     const commonParams = {
       reporterCode: input.reporter_code,
-      period: periodStr,
-      partnerCode: input.partner_code,
+      period: servedPeriods.join(','),
+      partnerCode: partners,
       cmdCode,
       classificationCode: input.classification,
       typeCode: 'C' as const,
       freqCode: resolveFrequency(input),
     };
 
-    // Both flows share one deadline. A failure that ends the call stops the other flow before the
-    // call settles, so no preview request starts after it returns. A flow whose every period
-    // failed transiently lets the other finish, so the thrown reason ranks both flows' failures.
     const deadlineAt = Date.now() + TRADE_DATA_DEADLINE_MS;
-    const stop = new AbortController();
-    const signal = AbortSignal.any([ctx.signal, stop.signal]);
-    const fetchFlow = (flowCode: 'X' | 'M'): Promise<TradeQueryResult> =>
-      svc.fetchTradeData({ ...commonParams, flowCode }, signal, deadlineAt).catch((error) => {
-        if (!periodFailuresOf(error)) stop.abort(error);
-        throw error;
-      });
-    const outcomes = await Promise.allSettled([fetchFlow('X'), fetchFlow('M')]);
-    if (stop.signal.aborted) throw stop.signal.reason;
-    const [exportOutcome, importOutcome] = outcomes;
-    if (exportOutcome.status === 'rejected' || importOutcome.status === 'rejected')
-      throw periodFailureError(
-        outcomes.flatMap((outcome) =>
-          outcome.status === 'rejected'
-            ? (periodFailuresOf(outcome.reason) ?? [])
-            : (outcome.value.failedPeriods ?? []),
-        ),
-      );
-    const exportResult = exportOutcome.value;
-    const importResult = importOutcome.value;
+    const { exportResult, importResult, failures } = await fetchBalanceFlows(
+      commonParams,
+      requests,
+      ctx.signal,
+      deadlineAt,
+    );
+    ctx.signal.throwIfAborted();
 
     // A period counts only when both flows completed it.
-    const failures = [...(exportResult.failedPeriods ?? []), ...(importResult.failedPeriods ?? [])];
-    const failed = new Set(failures.map((failure) => failure.period));
-    const unservedPeriods = [
-      ...servedPeriods.filter((period) => failed.has(period)),
-      ...requestedPeriods.slice(periodCap),
-    ];
+    const { failed, completedPeriods, unservedPeriods } = batch.coverage(failures);
     if (unservedPeriods.length > 0) ctx.enrich({ unservedPeriods });
     const truncated = exportResult.truncated || importResult.truncated;
     const referenceNotice = [
@@ -393,32 +453,65 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
     ].join(' ');
     if (referenceNotice) ctx.enrich({ referenceNotice });
 
-    // Get reporter name from either result
-    const reporterDesc =
-      exportResult.records[0]?.reporterDesc ??
-      importResult.records[0]?.reporterDesc ??
-      String(input.reporter_code);
-
-    const periodMap = new Map<string, { exports?: FlowValues; imports?: FlowValues }>();
-
-    for (const p of servedPeriods) {
-      if (!failed.has(p)) periodMap.set(p, {});
+    // Comtrade can substitute area codes (381 returns Italy, 380). Never charge one area's
+    // values to another, even when the two requests of a split balance disagree.
+    const rows = [...exportResult.records, ...importResult.records].filter(
+      (row) => !failed.has(row.period),
+    );
+    const reporterCode = rows[0]?.reporterCode ?? input.reporter_code;
+    const reporterDesc = rows[0]?.reporterDesc ?? String(reporterCode);
+    const actualPartners = new Set(rows.map((row) => row.partnerCode));
+    if (
+      rows.some((row) => row.reporterCode !== reporterCode) ||
+      (!Array.isArray(partners) && actualPartners.size > 1)
+    ) {
+      throw malformedResponse();
     }
+    const extraPartners = [...actualPartners].filter((code) => !partnerList.includes(code));
+    const balancePartners = Array.isArray(partners)
+      ? [...partnerList, ...extraPartners]
+      : [rows[0]?.partnerCode ?? partners];
 
-    for (const r of exportResult.records) {
-      if (failed.has(r.period)) continue;
-      const entry = periodMap.get(r.period) ?? {};
-      entry.exports = addFlowValue(entry.exports, r.primaryValue);
-      periodMap.set(r.period, entry);
+    const periodMap = new Map<
+      string,
+      {
+        period: string;
+        partnerCode: number;
+        exports?: FlowValues;
+        imports?: FlowValues;
+        records: TradeFlowRecord[];
+      }
+    >();
+    const names = new Map<number, string>();
+    const reference = getComtradeReferenceService();
+    for (const period of completedPeriods)
+      for (const partnerCode of balancePartners)
+        periodMap.set(`${period}/${partnerCode}`, { period, partnerCode, records: [] });
+    for (const [side, result] of [
+      ['exports', exportResult],
+      ['imports', importResult],
+    ] as const) {
+      for (const row of result.records) {
+        if (failed.has(row.period)) continue;
+        const entry = periodMap.get(`${row.period}/${row.partnerCode}`);
+        if (!entry) continue;
+        entry[side] = addFlowValue(entry[side], row.primaryValue);
+        entry.records.push(row);
+        if (!names.has(row.partnerCode)) names.set(row.partnerCode, row.partnerDesc);
+      }
     }
-    for (const r of importResult.records) {
-      if (failed.has(r.period)) continue;
-      const entry = periodMap.get(r.period) ?? {};
-      entry.imports = addFlowValue(entry.imports, r.primaryValue);
-      periodMap.set(r.period, entry);
-    }
-
-    const periods = Array.from(periodMap.entries()).map(([period, { exports, imports }]) => {
+    const pairs = Array.from(periodMap.values());
+    const answered = pairs.flatMap((entry) => entry.records);
+    const answeredPeriods = Map.groupBy(answered, (row) => row.period);
+    const emptyPeriods = completedPeriods.filter((period) => !answeredPeriods.has(period));
+    const { missing: coverageMissing, editionNotice: coverageEditionNotice } = commodityCoverage(
+      truncated ? undefined : codes,
+      [answered],
+      failed,
+    );
+    const activeCodes = truncated ? [] : codes.filter((code) => !coverageMissing.includes(code));
+    const periods = pairs.map(({ period, partnerCode, exports, imports, records }) => {
+      const missing = records.length ? missingSelectors(activeCodes, records) : [];
       const exportValues = exports?.knownValues ?? [];
       const importValues = imports?.knownValues ?? [];
       const exportsUsd = exportValues.length ? sumUsd(exportValues) : undefined;
@@ -433,13 +526,15 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         exportsUsd !== undefined &&
         importsUsd !== undefined;
       const absentNote =
-        !exports && !imports
-          ? NEITHER_FLOW_NOTE
-          : !imports
-            ? 'Export data only; no import data found for this period.'
-            : !exports
-              ? 'Import data only; no export data found for this period.'
-              : undefined;
+        (!exports && exportResult.truncated) || (!imports && importResult.truncated)
+          ? 'The preview reached its row limit. Missing flow coverage is unknown.'
+          : !exports && !imports
+            ? NEITHER_FLOW_NOTE
+            : !imports
+              ? 'Export data only; no import data found for this period.'
+              : !exports
+                ? 'Import data only; no export data found for this period.'
+                : undefined;
       const note = [
         absentNote,
         ...unknownNotes,
@@ -449,52 +544,79 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         .join(' ');
       return {
         period,
+        ...(!truncated &&
+          !exports &&
+          !imports &&
+          periodCounterparts(reference, period, reporterCode, partnerCode, 'C')),
+        ...(Array.isArray(partners) && {
+          partnerCode,
+          partnerDesc:
+            names.get(partnerCode) ??
+            reference.getCountryByCode(partnerCode)?.name ??
+            String(partnerCode),
+        }),
         ...(exportsUsd !== undefined && { exportsUsd }),
         ...(importsUsd !== undefined && { importsUsd }),
         ...(canBalance && {
           balanceUsd: sumUsd([...exportValues, ...importValues.map((amount) => -amount)]),
         }),
         ...(canBalance && importsUsd > 0 && { coverageRatio: exportsUsd / importsUsd }),
+        ...(missing.length > 0 && { cmdCodesWithoutRecords: missing }),
         ...(note && { note }),
       };
     });
-    const emptyPeriods = periods.filter((p) => p.note === NEITHER_FLOW_NOTE).map((p) => p.period);
 
-    if (emptyPeriods.length === periods.length) {
+    if (emptyPeriods.length === completedPeriods.length) {
       // An answered-empty period is not "no data" for the periods that failed.
       if (failures.length > 0)
         throw periodFailureError(
           failures,
           periods.length > 0
             ? {
-                lead: `Served period${periods.length === 1 ? '' : 's'} ${emptyPeriods.join(', ')} returned no trade data.`,
+                lead: `Served period${emptyPeriods.length === 1 ? '' : 's'} ${emptyPeriods.join(', ')} returned no trade data.`,
               }
             : {},
         );
-      const lead = `No trade data found for reporter ${input.reporter_code}${input.partner_code === 0 ? '' : ` and partner ${input.partner_code}`}, periods [${servedPeriods.join(', ')}]`;
-      const reference = getComtradeReferenceService();
+      const lead = `${truncated ? 'No matching rows in the capped preview' : 'No trade data found'} for reporter ${input.reporter_code}${partners === 0 ? '' : ` and partner ${partners}`}, periods [${servedPeriods.join(', ')}]`;
       const status = reference.getReporterStatus(input.reporter_code, servedPeriods);
-      const partnerStatus = reference.getReporterStatus(
-        input.partner_code,
-        servedPeriods,
-        'partner',
-      );
+      const partnerStatuses = partnerList.map((code) => ({
+        code,
+        status: reference.getReporterStatus(code, servedPeriods, 'partner'),
+      }));
+      const partnerStatus = partnerStatuses.length === 1 ? partnerStatuses[0]?.status : undefined;
+      const selectionDetails = {
+        ...(Array.isArray(partners) &&
+          !truncated && {
+            partnersWithoutRecords: missingPartners(partners, [], servedPeriods, 'C'),
+          }),
+        ...(unserved.length && { unservedPartners: unserved }),
+        ...(unservedPeriods.length && { unservedPeriods }),
+        ...(unservedCmdCodes.length && { unservedCmdCodes }),
+      };
       const reporterHint = reporterCounterpartNotice(
         input.reporter_code,
         status,
         'C',
         servedPeriods,
       );
-      const partnerHint = partnerCounterpartNotice(
-        input.partner_code,
-        partnerStatus,
-        'C',
-        servedPeriods,
-      );
+      const selectionHint =
+        [
+          ...partnerStatuses.map(({ code, status }) =>
+            partnerCounterpartNotice(code, status, 'C', servedPeriods),
+          ),
+          partnerCoverageTrailer.partnersWithoutRecords.render(
+            selectionDetails.partnersWithoutRecords,
+          ),
+          partnerCoverageTrailer.unservedPartners.render(selectionDetails.unservedPartners),
+          balanceSelectionTrailer.unservedPeriods.render(selectionDetails.unservedPeriods),
+          balanceSelectionTrailer.unservedCmdCodes.render(selectionDetails.unservedCmdCodes),
+        ]
+          .filter(Boolean)
+          .join(' ') || undefined;
       const suggestedReporterCode =
         status.referenceStatus === 'unknown' ? undefined : status.suggestedReporterCode;
       const suggestedPartnerCode =
-        partnerStatus.referenceStatus === 'unknown'
+        !partnerStatus || partnerStatus.referenceStatus === 'unknown'
           ? undefined
           : partnerStatus.suggestedReporterCode;
       if (status.referenceStatus === 'partner_only') {
@@ -502,8 +624,9 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
           suggestedPartnerCode === undefined ? '' : ` and partner_code ${suggestedPartnerCode}`;
         throw ctx.fail(
           'partner_only_reporter',
-          [`${lead}.`, reporterHint, partnerHint].filter(Boolean).join(' '),
+          [`${lead}.`, reporterHint, selectionHint].filter(Boolean).join(' '),
           {
+            ...selectionDetails,
             ...(suggestedReporterCode !== undefined && {
               suggestedReporterCode,
               recovery: {
@@ -515,7 +638,7 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         );
       }
       const editionDiagnosis =
-        !truncated && input.classification === 'HS' && codes.length > 0
+        !truncated && input.classification === 'HS'
           ? await diagnoseHsEditionMismatches({
               classification: input.classification,
               deadlineAt,
@@ -523,7 +646,7 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
               missingSlices: servedPeriods.map((period) => ({
                 reporterCode: input.reporter_code,
                 period,
-                cmdCodes: codes,
+                cmdCodes: selectors,
               })),
               records: [],
               signal: ctx.signal,
@@ -534,7 +657,7 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
           ? 'A preview response reached 500 records; coverage may be incomplete. Narrow the commodity query.'
           : undefined,
         reporterHint,
-        partnerHint,
+        selectionHint,
         ...(editionDiagnosis?.sentences ?? []),
       ].filter((sentence) => sentence !== undefined);
       const retryParts = [
@@ -565,69 +688,64 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
               }
             : ctx.recoveryFor('no_data');
       throw ctx.fail('no_data', sentences.length > 0 ? `${lead}. ${sentences.join(' ')}` : lead, {
+        ...selectionDetails,
         ...recoveryData,
         ...(truncated && { truncated }),
       });
     }
 
     const notices = failures.length > 0 ? [describePeriodFailures(failures)] : [];
-    const completedPeriods = servedPeriods.filter((period) => !failed.has(period));
-    let missingByPeriod: Map<string, string[]> | undefined;
+    if (reporterCode !== input.reporter_code)
+      notices.push(
+        `UN Comtrade returned reporter ${reporterCode} for reporter_code ${input.reporter_code}. The balance uses the returned code.`,
+      );
+    if (extraPartners.length)
+      notices.push(
+        `UN Comtrade returned partner codes outside partner_code [${partnerList.join(', ')}]: ${extraPartners.join(', ')}. Balances use the returned codes.`,
+      );
+    if (Array.isArray(partners)) {
+      const warning = mixedPartnerBreakdownNotice(balancePartners, answered);
+      if (warning) notices.push(warning);
+      if (!truncated && !failed.size) {
+        const gaps = missingPartners(partners, answered, completedPeriods, 'C');
+        if (gaps.length) ctx.enrich({ partnersWithoutRecords: gaps });
+      }
+    }
     let editionDiagnosis: Awaited<ReturnType<typeof diagnoseHsEditionMismatches>> | undefined;
-    let coverageEditionNotice: string | undefined;
-    let coverageMissing: string[] = [];
 
     if (!truncated) {
-      const coverage = commodityCoverage(
-        codes,
-        [exportResult.records, importResult.records],
-        failed,
-      );
-      coverageMissing = coverage.missing;
-      coverageEditionNotice = coverage.editionNotice;
       if (coverageMissing.length > 0) ctx.enrich({ cmdCodesWithoutRecords: coverageMissing });
-      if (codes.length > 0) {
-        missingByPeriod = missingSelectorsByPeriod(
-          codes,
-          [exportResult.records, importResult.records],
-          completedPeriods,
-          new Set(coverageMissing),
-        );
-        if (input.classification === 'HS') {
-          const allRecords = [...exportResult.records, ...importResult.records];
-          const combinedByPeriod = Map.groupBy(
-            allRecords.filter((row) => !failed.has(row.period)),
-            (row) => row.period,
-          );
-          const missingSlices: MissingHsSlice[] = [];
-          for (const period of completedPeriods) {
-            const sliceMissing = missingSelectors(codes, combinedByPeriod.get(period) ?? []);
-            if (sliceMissing.length > 0) {
-              missingSlices.push({
-                reporterCode: input.reporter_code,
-                period,
-                cmdCodes: sliceMissing,
-              });
-            }
-          }
-          if (missingSlices.length > 0) {
-            editionDiagnosis = await diagnoseHsEditionMismatches({
-              classification: input.classification,
-              deadlineAt,
-              freqCode: commonParams.freqCode,
-              missingSlices,
-              records: allRecords,
-              signal: ctx.signal,
+      if (input.classification === 'HS') {
+        const missingSlices: MissingHsSlice[] = [];
+        for (const period of completedPeriods) {
+          const sliceMissing = missingSelectors(selectors, answeredPeriods.get(period) ?? []);
+          if (sliceMissing.length > 0) {
+            missingSlices.push({
+              reporterCode,
+              period,
+              cmdCodes: sliceMissing,
             });
           }
+        }
+        if (missingSlices.length > 0) {
+          editionDiagnosis = await diagnoseHsEditionMismatches({
+            classification: input.classification,
+            deadlineAt,
+            freqCode: commonParams.freqCode,
+            missingSlices,
+            records: answered,
+            signal: ctx.signal,
+          });
         }
       }
     }
 
     const unexplainedEmptyPeriods = emptyPeriods.filter(
-      (period) => !editionDiagnosis?.explainedPeriods.has(period),
+      (period) =>
+        !editionDiagnosis?.explainedPeriods.has(period) &&
+        periods.some((row) => row.period === period && !row.counterpartNotice),
     );
-    if (unexplainedEmptyPeriods.length > 0)
+    if (!truncated && unexplainedEmptyPeriods.length > 0)
       notices.push(
         unexplainedEmptyPeriods.length === 1
           ? `Period ${unexplainedEmptyPeriods[0]} returned no export or import data; use comtrade_get_data_availability to check whether it is published.`
@@ -658,17 +776,13 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
-      periods: periods.map((entry) => {
-        const periodMissing = missingByPeriod?.get(entry.period);
-        return periodMissing?.length ? { ...entry, cmdCodesWithoutRecords: periodMissing } : entry;
-      }),
-      reporterCode: input.reporter_code,
+      periods,
+      reporterCode,
       reporterDesc,
-      partnerCode: input.partner_code,
-      partnerDesc:
-        exportResult.records[0]?.partnerDesc ??
-        importResult.records[0]?.partnerDesc ??
-        String(input.partner_code),
+      ...(!Array.isArray(partners) && {
+        partnerCode: rows[0]?.partnerCode,
+        partnerDesc: rows[0]?.partnerDesc,
+      }),
       ...(codes.length > 0 && { cmdCodes: codes }),
       ...(bec && { classification: bec }),
       mirrorCaveat: `Balance ${bec ? 'uses this reporter’s trade values in the selected BEC revision. Check isOriginalClassification on the underlying trade flow rows for the basis when supplied' : 'reflects values as reported by this country'}. Mirror asymmetry is common — the partner country may report different values for the same flow due to CIF/FOB valuation, timing, re-exports, and country definition differences. Use comtrade_get_data_availability with include_reporting_basis=true to check a dataset’s valuation basis, partner attribution rule, and trade system.`,
@@ -677,13 +791,16 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
 
   format: (result) => {
     const lines = [`## Trade Balance: ${result.reporterDesc} (code ${result.reporterCode})`];
-    lines.push(`**Partner:** ${result.partnerDesc} (code ${result.partnerCode})`);
+    if (result.partnerCode !== undefined)
+      lines.push(`**Partner:** ${result.partnerDesc} (code ${result.partnerCode})`);
     if (result.classification) lines.push(`**Classification:** ${result.classification}`);
     if (result.cmdCodes?.length) {
       lines.push(`**Commodities:** ${result.cmdCodes.join(', ')}`);
     }
     for (const p of result.periods) {
       lines.push(`\n### Period: ${p.period}`);
+      if (p.partnerCode !== undefined)
+        lines.push(`**Partner:** ${p.partnerDesc} (code ${p.partnerCode})`);
       if (p.exportsUsd != null)
         lines.push(`**Exports:** $${tradeNumberFormat.format(p.exportsUsd)} USD`);
       if (p.importsUsd != null)
@@ -701,6 +818,15 @@ export const getTradeBalanceTool = tool('comtrade_get_trade_balance', {
         lines.push(`**Commodity codes without records:** ${p.cmdCodesWithoutRecords.join(', ')}`);
       }
       if (p.note) lines.push(`> Note: ${p.note}`);
+      if (p.counterpartNotice) lines.push(`> ${p.counterpartNotice}`);
+      if (p.suggestedReporterCode !== undefined || p.suggestedPartnerCode !== undefined) {
+        const filters = {
+          period: [p.period],
+          reporter_code: p.suggestedReporterCode,
+          partner_code: p.suggestedPartnerCode ?? p.partnerCode,
+        };
+        lines.push(`> Retry this pair with these filter changes: \`${JSON.stringify(filters)}\`.`);
+      }
     }
     lines.push(`\n> *${result.mirrorCaveat}*`);
     return [{ type: 'text', text: lines.join('\n') }];

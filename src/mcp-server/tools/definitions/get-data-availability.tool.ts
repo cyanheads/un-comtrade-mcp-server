@@ -14,16 +14,24 @@ import {
   resolveFrequency,
 } from '@/mcp-server/tools/comtrade-input.js';
 import {
+  expandedSelector,
+  observeExpandedSelectors,
+} from '@/mcp-server/tools/expanded-selectors.js';
+import {
+  periodCounterparts,
+  periodReporterFields,
   type ReporterWithoutRecords,
   renderReportersWithoutRecords,
   reporterCounterpartNotice,
   reporterWithoutRecordsItemSchema,
 } from '@/mcp-server/tools/reporter-notice.js';
+import { checkSitcCoverage } from '@/mcp-server/tools/sitc-coverage.js';
 import { tradeNumberFormat } from '@/mcp-server/tools/trade-values.js';
 import {
   DEFAULT_META_DEADLINE_MS,
   getComtradeMetaService,
   resolveAvailabilityClassification,
+  SITC_EDITIONS,
 } from '@/services/comtrade-meta/comtrade-meta-service.js';
 import type {
   DataAvailabilityRecord,
@@ -32,7 +40,7 @@ import type {
 } from '@/services/comtrade-meta/types.js';
 import { getComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
 
-const SS_FALLBACK_CLASSIFICATIONS = new Set(['SS', 'S1', 'S2', 'S3', 'S4', 'B4', 'B5']);
+const SS_FALLBACK_CLASSIFICATIONS = new Set(['SS', ...SITC_EDITIONS, 'B4', 'B5']);
 
 const ReportingBasisPublicationSchema = z.object({
   date: z.string().describe('Publication date (YYYY-MM-DD) supplied by UN Comtrade.'),
@@ -115,6 +123,7 @@ function indexMetadata(entries: readonly DatasetMetadataRecord[]) {
       list.push(entry);
       byDatasetCode.set(entry.datasetCode, list);
     }
+    if (entry.reporterCode === undefined || entry.period === undefined) continue;
     const rpKey = `${entry.reporterCode}/${entry.period}`;
     const rpList = byReporterPeriod.get(rpKey) ?? [];
     rpList.push(entry);
@@ -167,12 +176,20 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
         .describe(
           'M49 reporter code or nonempty array of codes to check in one call. Omit to browse availability across all reporters; codes from an array with no matching datasets are listed in reportersWithoutRecords.',
         ),
-      period: periodSchema
-        .optional()
-        .describe(
-          'Period to check: YYYY (annual) or YYYYMM (monthly). ' +
-            'Omit to see all available periods for the reporter.',
-        ),
+      period: expandedSelector(
+        periodSchema
+          .optional()
+          .describe('One YYYY or YYYYMM period. Omit for all periods at the selected frequency.'),
+        z
+          .union([
+            periodSchema.describe('One year or month.'),
+            z.array(periodSchema).min(1).describe('Years or months at one frequency.'),
+          ])
+          .optional()
+          .describe(
+            'One period or a nonempty list, all YYYY or all YYYYMM. Omit for all periods at the selected frequency.',
+          ),
+      ),
       freq: frequencySchema
         .optional()
         .describe(
@@ -195,7 +212,7 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
         )
         .optional()
         .describe(
-          'Classification code filter. Omitted or blank selects as-reported HS for goods or EB for services. Specify EB10 or EB02 to check that services series explicitly.',
+          'Omitted or blank selects as-reported HS for goods or EB for services. SS lists all published SITC editions (S1–S4), including conversions. Specify EB10 or EB02 for that services series.',
         ),
       include_reporting_basis: z
         .boolean()
@@ -259,6 +276,20 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
   }),
 
   enrichment: {
+    periodGaps: z
+      .array(
+        z
+          .object({
+            ...periodReporterFields,
+            reporterCode: z.number().describe('Requested M49 reporter code.'),
+            period: z.string().describe('Requested period without a matching dataset.'),
+          })
+          .describe('One missing reporter and period.'),
+      )
+      .optional()
+      .describe(
+        'Missing periods from an explicit list for selected reporters with other matching datasets, before paging.',
+      ),
     reportersWithoutRecords: z
       .array(reporterWithoutRecordsItemSchema)
       .optional()
@@ -274,6 +305,13 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
   },
 
   enrichmentTrailer: {
+    periodGaps: {
+      render: (gaps) => {
+        if (!gaps?.length) return '';
+        const summary = `**Missing periods by reporter:** ${gaps.map((gap) => `${gap.reporterCode} (${gap.period})`).join(', ')}.`;
+        return [summary, ...gaps.map((gap) => gap.counterpartNotice)].filter(Boolean).join(' ');
+      },
+    },
     reportersWithoutRecords: { render: renderReportersWithoutRecords },
   },
 
@@ -294,6 +332,8 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
     const reporters = Array.isArray(input.reporter_code)
       ? [...new Set(input.reporter_code)]
       : input.reporter_code;
+    const period = Array.isArray(input.period) ? [...new Set(input.period)] : input.period;
+    if (Array.isArray(period)) observeExpandedSelectors(ctx, 'comtrade_get_data_availability');
 
     const records = await svc.getDataAvailability(
       {
@@ -301,14 +341,33 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
         typeCode: input.type_code,
         classificationCode,
         ...(reporters !== undefined && { reporterCode: reporters }),
-        ...(input.period && { period: input.period }),
+        ...(period && { period }),
       },
       ctx.signal,
       deadlineAt,
     );
     ctx.signal.throwIfAborted();
 
-    const periods = input.period ? [input.period] : undefined;
+    const periods = typeof period === 'string' ? [period] : period;
+    if (Array.isArray(period) && reporters !== undefined) {
+      const published = Map.groupBy(records, (row) => row.reporterCode);
+      const reference = getComtradeReferenceService();
+      const periodGaps = (Array.isArray(reporters) ? reporters : [reporters]).flatMap(
+        (reporterCode) => {
+          const rows = published.get(reporterCode);
+          if (!rows) return [];
+          const answered = new Set(rows.map((row) => row.period));
+          return period
+            .filter((value) => !answered.has(value))
+            .map((period) => ({
+              reporterCode,
+              period,
+              ...periodCounterparts(reference, period, reporterCode, undefined, input.type_code),
+            }));
+        },
+      );
+      if (periodGaps.length) ctx.enrich({ periodGaps });
+    }
     if (Array.isArray(reporters)) {
       const answered = new Set(records.map((record) => record.reporterCode));
       const reference = getComtradeReferenceService();
@@ -330,6 +389,7 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
       if (reportersWithoutRecords.length > 0) ctx.enrich({ reportersWithoutRecords });
     }
 
+    const notices: string[] = [];
     if (records.length === 0) {
       const counterpart =
         typeof reporters === 'number'
@@ -346,24 +406,16 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
           : Array.isArray(reporters)
             ? `${reporters.length === 1 ? 'reporter' : 'reporters'} ${reporters.join(', ')}`
             : `reporter ${reporters}`;
-      ctx.enrich.notice(
+      notices.push(
         `No data availability records found for ${[
           ...(reporterLabel !== undefined ? [reporterLabel] : []),
-          ...(input.period ? [`period ${input.period}`] : []),
+          ...(periods
+            ? [`${periods.length === 1 ? 'period' : 'periods'} ${periods.join(', ')}`]
+            : []),
           `classification ${classificationCode}`,
         ].join(', ')}. ${counterpart ?? 'Try a different reporter, period, or classification.'}`,
       );
-      return {
-        datasets: [],
-        totalDatasets: 0,
-        truncated: false,
-        offset: input.offset,
-        shown: 0,
-      };
-    }
-
-    const notices: string[] = [];
-    if (input.offset >= records.length) {
+    } else if (input.offset >= records.length) {
       notices.push(
         `This offset is past the end of the matching datasets. The largest offset that returns a row is ${records.length - 1}.`,
       );
@@ -458,6 +510,23 @@ export const getDataAvailabilityTool = tool('comtrade_get_data_availability', {
       }
     }
 
+    if (input.type_code === 'C' && classificationCode === 'HS') {
+      if (reporters === undefined && periods === undefined) {
+        notices.push(
+          'This index covers HS. Use classification "SS" to browse all published SITC editions.',
+        );
+      } else {
+        const { notice } = await checkSitcCoverage({
+          hsRows: records,
+          freqCode,
+          deadlineAt,
+          signal: ctx.signal,
+          periods,
+          reporters: typeof reporters === 'number' ? [reporters] : reporters,
+        });
+        if (notice) notices.push(notice);
+      }
+    }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {

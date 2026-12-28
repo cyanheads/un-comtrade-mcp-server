@@ -16,15 +16,14 @@ const AVAILABILITY_ROUTE =
   'Use comtrade_get_data_availability with type_code="S" and classification="EB" to check coverage and the scheme each period was reported in.';
 
 /**
- * The scheme catalogs listing a service code: `undefined` when they did not load, or did not
+ * The scheme catalogs by service code: `undefined` when they did not load, or did not
  * answer before `deadlineAt` (the call's budget, shared with the data fetch). The first lookup
  * loads three catalogs; later ones read the cache. Caller cancellation propagates.
  */
 async function serviceCodeSchemes(
-  code: string,
   signal: AbortSignal,
   deadlineAt: number,
-): Promise<readonly EbScheme[] | undefined> {
+): Promise<Map<string, readonly EbScheme[]> | undefined> {
   signal.throwIfAborted();
   const remainingMs = deadlineAt - Date.now();
   if (remainingMs <= 0) return;
@@ -42,7 +41,9 @@ async function serviceCodeSchemes(
     );
     if (listing.status === 'untagged') return;
     // codeSchema uppercases; EB.json keeps a few lowercase ids (3a.3.1).
-    return listing.categories.find((category) => category.id.toUpperCase() === code)?.schemes ?? [];
+    return new Map(
+      listing.categories.map((category) => [category.id.toUpperCase(), category.schemes]),
+    );
   } catch (error) {
     if (signal.aborted || !budget.signal.aborted) throw error;
     return;
@@ -57,7 +58,7 @@ async function serviceCodeSchemes(
  * `deadlineAt`, and issues no `preview` or `getDA` requests.
  */
 export async function servicesSchemeNotice(
-  serviceCode: string | undefined,
+  serviceCode: string | string[] | undefined,
   classification: ServicesClassification,
   signal: AbortSignal,
   deadlineAt: number,
@@ -67,25 +68,30 @@ export async function servicesSchemeNotice(
     sentences.push(
       `${classification} serves UN Comtrade's conversions from other schemes; rows reported in ${classification} itself are served under classification "EB".`,
     );
-  const schemes = serviceCode ? await serviceCodeSchemes(serviceCode, signal, deadlineAt) : [];
-  if (schemes === undefined) {
-    sentences.push(
-      `The EB scheme catalogs did not load, so service code ${serviceCode} is not matched to a scheme.`,
-    );
-  } else if (schemes.length > 0) {
-    const listed = `Service code ${serviceCode} belongs to ${schemes.join(' and ')}`;
-    sentences.push(
-      classification === 'EB'
-        ? `${listed}; EB serves each reporter-period in the scheme it was reported in, so a period reported in another scheme has no rows for this code.`
-        : `${listed}.`,
-    );
+  const codes = Array.isArray(serviceCode) ? serviceCode : serviceCode ? [serviceCode] : [];
+  const catalog = codes.length ? await serviceCodeSchemes(signal, deadlineAt) : undefined;
+  const converted = new Set<EbScheme>();
+  for (const code of codes) {
+    const schemes = catalog?.get(code);
+    if (!catalog) {
+      sentences.push(
+        `The EB scheme catalogs did not load, so service code ${code} is not matched to a scheme.`,
+      );
+    } else if (schemes?.length) {
+      for (const scheme of schemes) if (scheme !== 'EB10S') converted.add(scheme);
+      const listed = `Service code ${code} belongs to ${schemes.join(' and ')}`;
+      sentences.push(
+        classification === 'EB'
+          ? `${listed}; EB serves each reporter-period in the scheme it was reported in, so a period reported in another scheme has no rows for this code.`
+          : `${listed}.`,
+      );
+    }
   }
   sentences.push(AVAILABILITY_ROUTE);
   // EB10S has no converted series, so only EB10 and EB02 are levers.
-  const converted = schemes?.filter((scheme) => scheme !== 'EB10S') ?? [];
-  if (classification === 'EB' && converted.length > 0) {
+  if (classification === 'EB' && converted.size > 0) {
     sentences.push(
-      `Set classification to ${converted.map((scheme) => `"${scheme}"`).join(' or ')} for UN Comtrade's converted series.`,
+      `Set classification to ${[...converted].map((scheme) => `"${scheme}"`).join(' or ')} for UN Comtrade's converted series.`,
     );
   }
   return sentences.join(' ');
@@ -101,8 +107,8 @@ export async function servicesEmptyNotice(
   input: {
     reporter_code: number;
     flow_code: string;
-    partner_code?: number | undefined;
-    service_code?: string | undefined;
+    partner_code?: number | number[] | undefined;
+    service_code?: string | string[] | undefined;
   },
   classification: ServicesClassification,
   servedPeriods: readonly string[],
@@ -112,17 +118,20 @@ export async function servicesEmptyNotice(
   const sentences = [
     `No services trade records found for reporter ${input.reporter_code}, flow=${input.flow_code}, periods=[${servedPeriods.join(', ')}].`,
   ];
-  const taiwanPartner = input.partner_code === 490;
+  const taiwanPartner = Array.isArray(input.partner_code)
+    ? input.partner_code.includes(490)
+    : input.partner_code === 490;
   if (taiwanPartner) sentences.push('Use partner_code 158 for Taiwan services.');
   const counterparts = counterpartNotices(
     getComtradeReferenceService(),
     input.reporter_code,
-    input.partner_code,
+    typeof input.partner_code === 'number' ? input.partner_code : undefined,
     'S',
     servedPeriods,
   );
   sentences.push(...counterparts);
-  if (counterparts.length > 0 && !taiwanPartner) return sentences.join(' ');
+  if (counterparts.length > 0 && !taiwanPartner && !Array.isArray(input.partner_code))
+    return sentences.join(' ');
   sentences.push(
     await servicesSchemeNotice(input.service_code, classification, signal, deadlineAt),
   );

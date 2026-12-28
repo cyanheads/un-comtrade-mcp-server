@@ -12,8 +12,12 @@ import {
   periodSchema,
 } from '@/mcp-server/tools/comtrade-input.js';
 import { counterpartNotices } from '@/mcp-server/tools/reporter-notice.js';
+import { checkSitcCoverage } from '@/mcp-server/tools/sitc-coverage.js';
 import { sumUsd, tradeNumberFormat } from '@/mcp-server/tools/trade-values.js';
-import { getComtradeDataService } from '@/services/comtrade-data/comtrade-data-service.js';
+import {
+  getComtradeDataService,
+  TRADE_DATA_DEADLINE_MS,
+} from '@/services/comtrade-data/comtrade-data-service.js';
 import { getComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import { retrieveCommodityRanking, singlePeriodFailure } from './commodity-ranking.js';
 
@@ -233,6 +237,7 @@ export const getTopCommoditiesTool = tool('comtrade_get_top_commodities', {
     });
 
     const reference = getComtradeReferenceService();
+    const deadlineAt = Date.now() + TRADE_DATA_DEADLINE_MS;
     const result = await retrieveCommodityRanking(
       getComtradeDataService(),
       reference,
@@ -246,6 +251,7 @@ export const getTopCommoditiesTool = tool('comtrade_get_top_commodities', {
       },
       input.aggr_level,
       ctx.signal,
+      deadlineAt,
       input.parent_code || undefined,
     ).catch((error: unknown) => {
       throw singlePeriodFailure(error);
@@ -262,8 +268,19 @@ export const getTopCommoditiesTool = tool('comtrade_get_top_commodities', {
           'C',
           periods,
         );
+        if (!result.classificationCode && status.referenceStatus !== 'partner_only') {
+          const { notice } = await checkSitcCoverage({
+            deadlineAt,
+            signal: ctx.signal,
+            freqCode: periodFrequency(input.period),
+            reporters: [input.reporter_code],
+            periods,
+            target: 'commodity',
+          });
+          if (notice) counterparts.push(notice);
+        }
         ctx.enrich.notice(
-          `No commodity data found for reporter ${input.reporter_code}, flow=${input.flow_code}, period=${input.period}. ${counterparts.length > 0 ? counterparts.join(' ') : 'Use comtrade_get_data_availability to verify data exists.'}`,
+          `No HS commodity data found for reporter ${input.reporter_code}, flow=${input.flow_code}, period=${input.period}. ${counterparts.length > 0 ? counterparts.join(' ') : 'Use comtrade_get_data_availability to verify data exists.'}`,
         );
       } else {
         const scope = input.parent_code

@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServicesTradeTool } from '@/mcp-server/tools/definitions/get-services-trade.tool.js';
 import {
@@ -20,6 +20,7 @@ import {
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
 import { readTradeTable } from '../fixtures/read-trade-table.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
 const readPreviewFixture = (name: string) => readFileSync(join(PREVIEW_FIXTURES, name), 'utf8');

@@ -7,7 +7,6 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   type ComtradeDataService,
   periodFailureError,
-  TRADE_DATA_DEADLINE_MS,
 } from '@/services/comtrade-data/comtrade-data-service.js';
 import type { TradeDataParams, TradeFlowRecord } from '@/services/comtrade-data/types.js';
 import type { ComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
@@ -56,14 +55,14 @@ export async function retrieveCommodityRanking(
   params: TradeDataParams,
   level: 2 | 4 | 6,
   callerSignal: AbortSignal,
+  deadlineAt: number,
   parentCode?: string,
 ): Promise<CommodityRanking> {
-  const deadlineAt = Date.now() + TRADE_DATA_DEADLINE_MS;
   // A timer rather than AbortSignal.timeout: it is cleared when the ranking settles.
   const deadline = new AbortController();
   const timer = setTimeout(
     () => deadline.abort(new DOMException('The ranking time budget ran out.', 'TimeoutError')),
-    TRADE_DATA_DEADLINE_MS,
+    Math.max(0, deadlineAt - Date.now()),
   );
   const signal = AbortSignal.any([callerSignal, deadline.signal]);
   const records = new Map<string, TradeFlowRecord>();
@@ -112,12 +111,17 @@ export async function retrieveCommodityRanking(
         deadlineAt,
       );
       // The combined scoped query also includes TOTAL; only a genuinely empty response settles coverage.
-      if (!total.truncated && total.records.length === 0 && total.totalCount === 0) {
+      if (
+        !total.truncated &&
+        !total.failedPeriods?.length &&
+        total.records.length === 0 &&
+        total.totalCount === 0
+      ) {
         return {
           records: [],
           coverageComplete: true,
           coverageNotice:
-            'Matching TOTAL returned no rows, so no commodity has data for this reporter, partner, flow and period.',
+            'Matching HS TOTAL returned no rows for this reporter, partner, flow and period.',
           missingCodes: [],
         };
       }
@@ -128,6 +132,7 @@ export async function retrieveCommodityRanking(
       const edition = matching[0]?.classificationCode;
       if (
         total.truncated ||
+        total.failedPeriods?.length ||
         editions.size !== 1 ||
         !edition ||
         !/^H[0-6]$/.test(edition) ||

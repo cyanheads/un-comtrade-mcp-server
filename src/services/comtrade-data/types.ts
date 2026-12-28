@@ -7,18 +7,20 @@
 export interface TradeDataParams {
   /** Aggregation level for HS (2, 4, or 6). */
   aggrLevel?: number;
+  /** Limit balance previews to the first partner and commodity dimensions. */
+  breakdownMode?: 'classic';
   /** Goods or services classification code (HS, SITC, BEC, or EBOPS). */
   classificationCode?: string;
   /** Commodity codes or AG selectors, comma-separated. TOTAL = sum all commodities. */
   cmdCode?: string;
-  /** Trade flow code: M=import, X=export, RX=re-export, RM=re-import. */
-  flowCode: 'M' | 'X' | 'RX' | 'RM';
+  /** Validated UN Comtrade flow codes, comma-separated. */
+  flowCode: string;
   /** A=annual, M=monthly. */
   freqCode?: 'A' | 'M';
   /** Optional authenticated retrieval bound; upstream/subscription limits apply. */
   maxRecords?: number;
   /** Partner code; omit for all partners; 0 = World aggregate. */
-  partnerCode?: number;
+  partnerCode?: number | number[];
   /** Periods as YYYY (annual) or YYYYMM (monthly), joined as CSV. */
   period: string;
   /** M49 reporter code. */

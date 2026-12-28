@@ -4,7 +4,7 @@
  */
 import { z } from '@cyanheads/mcp-ts-core';
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as serverConfig from '@/config/server-config.js';
 import {
@@ -36,6 +36,7 @@ import {
   initComtradeMetaService,
 } from '@/services/comtrade-meta/comtrade-meta-service.js';
 import { initComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 beforeEach(() => {
   initComtradeDataService(
@@ -54,6 +55,52 @@ beforeEach(() => {
   vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
 });
 afterEach(() => vi.restoreAllMocks());
+
+it.each([getTradeBalanceTool, getTradeFlowsTool, getServicesTradeTool])(
+  '$name preserves padded quoted scalar partner codes on the wire',
+  async (tool) => {
+    const spy = vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockResolvedValue({
+      records: [],
+      totalCount: 0,
+      truncated: false,
+    });
+    const args = { reporter_code: 276, partner_code: ' 156 ', period: ['2022'] };
+    if (tool === getTradeBalanceTool) await runToolContract(getTradeBalanceTool, args);
+    else await runToolContract(tool, { ...args, flow_code: ' x ' });
+    expect(spy.mock.calls[0]?.[0].partnerCode).toBe(156);
+  },
+);
+
+it('bounds and validates every expanded selector without widening rankings', () => {
+  const input = { reporter_code: 276, period: ['2022'], flow_code: 'M' };
+  for (const [tool, key, value] of [
+    [getTradeFlowsTool, 'partner_code', 0],
+    [getServicesTradeTool, 'partner_code', 826],
+    [getTradeBalanceTool, 'partner_code', 156],
+    [getServicesTradeTool, 'service_code', ' sg '],
+    [getTradeFlowsTool, 'flow_code', ' xip '],
+    [getServicesTradeTool, 'flow_code', ' x '],
+  ] as const) {
+    const { flow_code, ...balance } = input;
+    const valid = (values: unknown[]) =>
+      tool.input.safeParse({
+        ...balance,
+        ...(tool !== getTradeBalanceTool && { flow_code }),
+        [key]: values,
+      }).success;
+    expect(valid(Array(1000).fill(value))).toBe(true);
+    for (const values of [[], [value, null], [value, ' '], Array(1001).fill(value)])
+      expect(valid(values)).toBe(false);
+  }
+  for (const flow_code of ['DX', 'FM', 'MIP', 'MOP', 'XIP', 'XOP', 'RX', 'RM']) {
+    expect(getTradeFlowsTool.input.safeParse({ ...input, flow_code }).success).toBe(true);
+    expect(getServicesTradeTool.input.safeParse({ ...input, flow_code }).success).toBe(false);
+  }
+  for (const flow_code of ['XOP', ['X', 'M']])
+    expect(
+      getTopPartnersTool.input.safeParse({ ...input, period: '2022', flow_code }).success,
+    ).toBe(false);
+});
 
 it('characterizes scalar reporters, annual defaults, and World requests', async () => {
   const spy = vi
@@ -613,10 +660,12 @@ it('characterizes pre-change reporter_code acceptance and rejection across avail
     ['152', 152],
     [' 152 ', 152],
   ] as const) {
+    metaSpy.mockClear();
     const run = await runToolContract(getDataAvailabilityTool, { reporter_code });
     expect(run.isError).not.toBe(true);
-    expect(metaSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ reporterCode: expected }),
+    expect(metaSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ reporterCode: expected, classificationCode: 'HS' }),
       expect.anything(),
       expect.any(Number),
     );
@@ -688,10 +737,12 @@ it('accepts identical single/quoted/array reporter_code shapes on both availabil
   ] as const;
 
   for (const [reporter_code, expected] of validCases) {
+    metaSpy.mockClear();
     const availRun = await runToolContract(getDataAvailabilityTool, { reporter_code });
     expect(availRun.isError).not.toBe(true);
-    expect(metaSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ reporterCode: expected }),
+    expect(metaSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ reporterCode: expected, classificationCode: 'HS' }),
       expect.anything(),
       expect.any(Number),
     );

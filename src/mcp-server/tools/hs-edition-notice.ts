@@ -4,6 +4,8 @@
  * @module mcp-server/tools/hs-edition-notice
  */
 
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { checkSitcCoverage } from '@/mcp-server/tools/sitc-coverage.js';
 import type { TradeFlowRecord } from '@/services/comtrade-data/types.js';
 import { getComtradeMetaService } from '@/services/comtrade-meta/comtrade-meta-service.js';
 import type { DataAvailabilityRecord } from '@/services/comtrade-meta/types.js';
@@ -59,11 +61,10 @@ const EMPTY_DIAGNOSIS: HsEditionDiagnosis = {
 };
 
 /**
- * Diagnose missing explicit HS codes for named reporters in completed, untruncated periods.
+ * Diagnose missing HS datasets and explicit codes in completed, untruncated periods.
  * Reuses unambiguous H0–H6 editions from returned rows for the same `(reporter, period)` before
- * making at most one batched `getDA` request for unexplained pairs (skipping partner-only
- * reporters), then loads only the H0–H6 catalogs returned for those pairs within `deadlineAt`.
- * Fails silently to an empty diagnosis on network/timeout errors while propagating caller abort.
+ * checking HS availability once for unexplained pairs and SITC for missing datasets.
+ * Only explicit codes need edition catalogs. Caller cancellation always propagates.
  */
 export async function diagnoseHsEditionMismatches({
   classification,
@@ -76,9 +77,6 @@ export async function diagnoseHsEditionMismatches({
   if (classification !== 'HS' || missingSlices.length === 0) return EMPTY_DIAGNOSIS;
   const activeSlices = missingSlices.filter((slice) => slice.cmdCodes.length > 0);
   if (activeSlices.length === 0) return EMPTY_DIAGNOSIS;
-  if (!activeSlices.some((slice) => slice.cmdCodes.some(isExplicitHsCode))) {
-    return EMPTY_DIAGNOSIS;
-  }
 
   signal.throwIfAborted();
   const reference = getComtradeReferenceService();
@@ -99,7 +97,6 @@ export async function diagnoseHsEditionMismatches({
   const needKeys = new Set<string>();
 
   for (const slice of activeSlices) {
-    if (!slice.cmdCodes.some(isExplicitHsCode)) continue;
     if (
       reference.getReporterStatus(slice.reporterCode, [slice.period]).referenceStatus ===
       'partner_only'
@@ -116,19 +113,19 @@ export async function diagnoseHsEditionMismatches({
     }
   }
 
+  let fallback = EMPTY_DIAGNOSIS;
   if (needKeys.size > 0) {
-    try {
-      const daRows = await getComtradeMetaService().getDataAvailability(
-        {
-          typeCode: 'C',
-          freqCode,
-          classificationCode: 'HS',
-          reporterCode: [...needReporters],
-          period: [...needPeriods],
-        },
-        signal,
-        deadlineAt,
-      );
+    const { hsRows: daRows, notice } = await checkSitcCoverage({
+      freqCode,
+      deadlineAt,
+      signal,
+      periods: [...needPeriods],
+      reporters: [...needReporters],
+      returned: records,
+      eligible: (code, period) => needKeys.has(`${code}\0${period}`),
+    });
+    if (notice) fallback = { ...EMPTY_DIAGNOSIS, sentences: [notice] };
+    if (daRows) {
       const daEditions = new Map<string, { edition: HsEdition | 'ambiguous'; original: boolean }>();
       for (const row of daRows) {
         const key = `${row.reporterCode}\0${row.period}`;
@@ -144,9 +141,6 @@ export async function diagnoseHsEditionMismatches({
       for (const [key, { edition }] of daEditions) {
         if (edition !== 'ambiguous') knownEditions.set(key, edition);
       }
-    } catch (error) {
-      if (signal.aborted) throw error;
-      // Degrade cleanly on getDA failure or deadline expiry.
     }
     signal.throwIfAborted();
   }
@@ -159,7 +153,7 @@ export async function diagnoseHsEditionMismatches({
     const edition = knownEditions.get(`${slice.reporterCode}\0${slice.period}`);
     if (edition && edition !== 'ambiguous') editionsToLoad.add(edition);
   }
-  if (editionsToLoad.size === 0) return EMPTY_DIAGNOSIS;
+  if (editionsToLoad.size === 0) return fallback;
 
   const remainingMs = deadlineAt - Date.now();
   const catalogs = new Map<HsEdition, Map<string, CommodityCode>>();
@@ -186,7 +180,7 @@ export async function diagnoseHsEditionMismatches({
       clearTimeout(timer);
     }
   }
-  if (catalogs.size === 0) return EMPTY_DIAGNOSIS;
+  if (catalogs.size === 0) return fallback;
 
   const byEdition = new Map<
     HsEdition,
@@ -227,10 +221,10 @@ export async function diagnoseHsEditionMismatches({
     }
   }
 
-  if (!anyExplained) return EMPTY_DIAGNOSIS;
+  if (!anyExplained) return fallback;
 
   const editions: HsEdition[] = [];
-  const sentences: string[] = [];
+  const sentences = [...fallback.sentences];
 
   for (const edition of HS_EDITIONS) {
     const entries = byEdition.get(edition);
@@ -341,12 +335,14 @@ export async function allReportersSubsetEditionNotice(
 export interface ReportersInOtherEdition {
   classificationCode: HsEdition;
   reporterCodes: number[];
+  reporterDescs: (string | null)[];
 }
 
 export type OtherEditionsCheckResult =
   | { status: 'not_applicable' }
-  | { status: 'incomplete' }
+  | { status: 'incomplete'; failed: 'catalog' | 'availability' }
   | {
+      hsRows: DataAvailabilityRecord[];
       listingEditions: HsEdition[];
       reportersInOtherEditions: ReportersInOtherEdition[];
       status: 'checked';
@@ -364,9 +360,8 @@ export interface FindReportersInOtherEditionsOptions {
 
 /**
  * For an as-reported `HS` reporter ranking on a code listed in a proper subset of H0–H6, check
- * `getDA` once for the period/frequency and group eligible reporting areas published in non-listing
- * HS editions. Checks `tagHsEditions` first so universal, unlisted, TOTAL, and non-HS queries make
- * zero `getDA` calls. Applies the ranking's eligibility filter (excludes 0, EU 97, ASEAN 975;
+ * the same HS coverage rows used for SITC diagnosis and group eligible reporting areas published
+ * in non-listing HS editions. Applies the ranking's eligibility filter (excludes 0, EU 97, ASEAN 975;
  * retains 490). Degrades cleanly on catalog/getDA failure or deadline expiry; caller abort throws.
  */
 export async function findReportersInOtherEditions({
@@ -388,28 +383,26 @@ export async function findReportersInOtherEditions({
     signal,
     deadlineAt,
   );
-  if (unavailableCatalogs.length > 0) return { status: 'incomplete' };
+  if (unavailableCatalogs.length > 0) return { status: 'incomplete', failed: 'catalog' };
 
   const listingEditions = matches[0]?.editions ?? [];
   if (listingEditions.length === 0 || listingEditions.length === HS_EDITIONS.length) {
     return { status: 'not_applicable' };
   }
 
+  // A capped ranking skips SITC inference, but independent edition metadata still applies.
   let daRows: DataAvailabilityRecord[];
   try {
     daRows = await getComtradeMetaService().getDataAvailability(
-      {
-        typeCode: 'C',
-        freqCode,
-        classificationCode: 'HS',
-        period,
-      },
+      { typeCode: 'C', freqCode, classificationCode: 'HS', period },
       signal,
       deadlineAt,
     );
   } catch (error) {
-    if (signal.aborted) throw error;
-    return { status: 'incomplete' };
+    signal.throwIfAborted();
+    if (!(error instanceof McpError) || error.code === JsonRpcErrorCode.RequestCancelled)
+      throw error;
+    return { status: 'incomplete', failed: 'availability' };
   }
   signal.throwIfAborted();
 
@@ -439,14 +432,17 @@ export async function findReportersInOtherEditions({
   for (const edition of HS_EDITIONS) {
     const codes = byEdition.get(edition);
     if (!codes?.size) continue;
+    const reporterCodes = [...codes].sort((a, b) => a - b);
     reportersInOtherEditions.push({
       classificationCode: edition,
-      reporterCodes: [...codes].sort((a, b) => a - b),
+      reporterCodes,
+      reporterDescs: reporterCodes.map((code) => reference.getCountryByCode(code)?.name ?? null),
     });
   }
 
   return {
     status: 'checked',
+    hsRows: daRows,
     listingEditions,
     reportersInOtherEditions,
   };

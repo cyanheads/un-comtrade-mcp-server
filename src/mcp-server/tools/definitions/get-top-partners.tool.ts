@@ -244,7 +244,7 @@ export const getTopPartnersTool = tool('comtrade_get_top_partners', {
       const periods = [input.period];
       const status = getComtradeReferenceService().getReporterStatus(input.reporter_code, periods);
       const counterpart = reporterCounterpartNotice(input.reporter_code, status, 'C', periods);
-      if (!result.truncated) {
+      if (!result.truncated && !result.failedPeriods?.length) {
         const editionDiagnosis = await diagnoseHsEditionMismatches({
           classification: input.classification,
           deadlineAt,

@@ -52,11 +52,11 @@ const rawTradeSchema = z.object({
     z.object({
       reporterCode: z.number().optional(),
       reporterDesc: nullableString,
-      partnerCode: z.number().optional(),
+      partnerCode: z.number(),
       partnerDesc: nullableString,
-      period: z.union([z.string(), z.number()]).optional(),
-      flowCode: z.string().optional(),
-      cmdCode: z.string().optional(),
+      period: z.union([z.string().trim().min(1), z.number()]).optional(),
+      flowCode: z.string().trim().min(1).optional(),
+      cmdCode: z.string().trim().min(1).optional(),
       cmdDesc: nullableString,
       classificationCode: nullableString,
       aggrLevel: nullableNumber,
@@ -104,7 +104,8 @@ function preferPartnerRow(candidate: RawTradeRow, current: RawTradeRow): boolean
   return JSON.stringify(candidate) < JSON.stringify(current);
 }
 
-function malformedResponse(): McpError {
+/** The response does not identify the requested trade dimensions unambiguously. */
+export function malformedResponse(): McpError {
   return new McpError(
     JsonRpcErrorCode.ServiceUnavailable,
     'UN Comtrade returned an invalid trade-data response. Retry the request.',
@@ -336,6 +337,28 @@ export class ComtradeDataService {
   constructor(_config: AppConfig, _storage: StorageService) {}
 
   /**
+   * Classic mode (https://uncomtrade.org/docs/data/) has only the first partner and commodity
+   * for one reporter, period and flow. Count raw tuples, before any local filter. HS AG2 spans
+   * 00–99. SITC AG1 spans 0–9 and AG2 may also include ten digit-X codes. Deeper levels can
+   * fill the window alone. An omitted commodity selects TOTAL. Keyed windows are unknown.
+   */
+  balanceRequestsPerPeriod(
+    classification: string,
+    codes: readonly string[],
+    partnerCount: number,
+  ): 1 | 2 {
+    if (getServerConfig().subscriptionKey) return 2;
+    let commodities = 0;
+    for (const code of codes) {
+      if (code === 'AG1') commodities += 10;
+      else if (code === 'AG2') commodities += classification.startsWith('S') ? 110 : 100;
+      else if (code.startsWith('AG')) return 2;
+      else commodities++;
+    }
+    return 2 * partnerCount * Math.max(1, commodities) < MAX_FREE_RECORDS ? 1 : 2;
+  }
+
+  /**
    * Periods one call serves: authenticated access batches every period into one request (12);
    * keyless preview spends `requestsPerPeriod` paced requests per period from a budget of 8.
    */
@@ -467,6 +490,12 @@ export class ComtradeDataService {
       flowCode: params.flowCode,
       period: params.period,
     });
+    if (params.breakdownMode) {
+      queryParams.set('breakdownMode', params.breakdownMode);
+      queryParams.set('motCode', '0');
+      queryParams.set('customsCode', 'C00');
+      queryParams.set('partner2Code', '0');
+    }
     if (params.reporterCode !== undefined) {
       queryParams.set(
         'reporterCode',
@@ -546,6 +575,24 @@ export class ComtradeDataService {
     });
 
     const rows = raw.data;
+    // Only a single-period request can identify a row without a period, before deduplication.
+    for (const row of rows) {
+      if (row.period !== undefined) continue;
+      if (params.period.includes(',')) throw malformedResponse();
+      row.period = params.period;
+    }
+    /**
+     * A scalar filter can identify an omitted flow. Reject conflicts for bilateral reads
+     * (a split balance would otherwise charge the wrong side) and multi-flow selections.
+     * Single-flow rankings over all reporters or partners filter their own dimensions.
+     */
+    const flows = new Set(params.flowCode.split(','));
+    const bilateral = params.reporterCode !== undefined && params.partnerCode !== undefined;
+    if (
+      (bilateral || flows.size > 1) &&
+      rows.some((row) => (row.flowCode === undefined ? flows.size !== 1 : !flows.has(row.flowCode)))
+    )
+      throw malformedResponse();
     const totalCount = raw.count ?? rows.length;
     const ref = getComtradeReferenceService();
     const isServicesQuery = typeCode === 'S';
@@ -599,7 +646,7 @@ export class ComtradeDataService {
      * (motCode=0, customsCode=C00, partner2Code=0), which carries the correct single total.
      *
      * For all-partners single-commodity queries (no partnerCode, no aggrLevel, single cmdCode):
-     * dedup by reporter/period/partner/commodity keeping the max-primaryValue row, since most partners
+     * dedup by reporter/period/partner/flow/commodity keeping the max-primaryValue row, since most partners
      * lack a C00 aggregate row and the highest-value row is the bilateral total. Only safe when
      * the query targets a single commodity (TOTAL or one code) — commodity breakdown queries
      * (aggrLevel set, or multi-code cmdCode) must NOT be deduped because they intentionally
@@ -625,7 +672,7 @@ export class ComtradeDataService {
           const reporter =
             row.reporterCode ??
             (typeof params.reporterCode === 'number' ? params.reporterCode : '');
-          const pc = `${reporter}/${row.period ?? ''}/${row.partnerCode ?? 0}/${row.cmdCode ?? ''}`;
+          const pc = `${reporter}/${row.period}/${row.partnerCode}/${row.flowCode ?? params.flowCode}/${row.cmdCode ?? ''}`;
           const existing = bestByPartner.get(pc);
           if (!existing || preferPartnerRow(row, existing)) {
             bestByPartner.set(pc, row);
@@ -639,7 +686,14 @@ export class ComtradeDataService {
       const reporterCode =
         row.reporterCode ??
         (typeof params.reporterCode === 'number' ? params.reporterCode : undefined);
-      if (reporterCode === undefined) throw malformedResponse();
+      if (
+        reporterCode === undefined ||
+        (!row.cmdCode &&
+          (params.cmdCode?.includes(',') ||
+            params.cmdCode?.startsWith('AG') ||
+            (isServicesQuery && !params.cmdCode)))
+      )
+        throw malformedResponse();
       const keepQtyUnit = !missingUnit(row.qty, row.qtyUnitCode);
       const keepAltQtyUnit = !missingUnit(row.altQty, row.altQtyUnitCode);
       const qtyUnitAbbr =
@@ -653,8 +707,7 @@ export class ComtradeDataService {
       const aggrLevel = row.aggrLevel ?? row.aggrlevel;
       const reporterEntry =
         typeof row.reporterCode === 'number' ? ref.getCountryByCode(row.reporterCode) : undefined;
-      const partnerEntry =
-        typeof row.partnerCode === 'number' ? ref.getCountryByCode(row.partnerCode) : undefined;
+      const partnerEntry = ref.getCountryByCode(row.partnerCode);
       const cmdEntry =
         typeof row.cmdCode === 'string' && row.cmdCode !== 'TOTAL'
           ? isServicesQuery
@@ -677,15 +730,15 @@ export class ComtradeDataService {
       return {
         reporterCode,
         reporterDesc: row.reporterDesc || reporterEntry?.name || String(row.reporterCode ?? ''),
-        partnerCode: row.partnerCode ?? 0,
-        partnerDesc: row.partnerDesc || partnerEntry?.name || String(row.partnerCode ?? ''),
+        partnerCode: row.partnerCode,
+        partnerDesc: row.partnerDesc || partnerEntry?.name || String(row.partnerCode),
         flowCode: row.flowCode ?? params.flowCode,
         cmdCode: row.cmdCode ?? params.cmdCode ?? 'TOTAL',
         cmdDesc:
           row.cmdDesc ||
           cmdEntry?.text ||
           (row.cmdCode === 'TOTAL' ? 'Total (all commodities)' : (row.cmdCode ?? '')),
-        period: String(row.period ?? ''),
+        period: String(row.period),
         ...(row.primaryValue != null && { primaryValue: row.primaryValue }),
         ...(fobvalue != null && { fobvalue }),
         ...(cifvalue != null && { cifvalue }),

@@ -8,6 +8,7 @@
 import { fileURLToPath } from 'node:url';
 import { createApp } from '@cyanheads/mcp-ts-core';
 import { getServerConfig } from './config/server-config.js';
+import { toolInput } from './config/tool-input.js';
 import { countriesResource } from './mcp-server/resources/definitions/countries.resource.js';
 import { hsClassificationResource } from './mcp-server/resources/definitions/hs-classification.resource.js';
 import { getDataAvailabilityTool } from './mcp-server/tools/definitions/get-data-availability.tool.js';
@@ -40,6 +41,7 @@ await createApp({
    * `stateful` — is no longer what an unconfigured host falls back to.
    */
   sessionMode: 'stateless',
+  input: toolInput,
   usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     lookupCountriesTool,

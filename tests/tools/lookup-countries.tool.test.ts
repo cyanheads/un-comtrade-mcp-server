@@ -4,13 +4,14 @@
  */
 
 import type { z } from '@cyanheads/mcp-ts-core';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { lookupCountriesTool } from '@/mcp-server/tools/definitions/lookup-countries.tool.js';
 import {
   type ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const mockConfig = {} as Parameters<typeof initComtradeReferenceService>[0];
 const mockStorage = {} as Parameters<typeof initComtradeReferenceService>[1];
@@ -135,6 +136,23 @@ describe('lookupCountriesTool', () => {
       expect(retry.structuredContent).toMatchObject({ matches: [{ id }], totalMatches: 1 });
     },
   );
+
+  it('distinguishes zero-padded area codes, filtered results and unknown codes', async () => {
+    const found = await runToolContract(lookupCountriesTool, { query: ' 000 ' });
+    expect(found.structuredContent).toMatchObject({ matches: [{ id: 0 }] });
+    expect(JSON.stringify(found.content)).toContain('**World** (code: 0)');
+    for (const [query, hint] of [
+      ['0', 'excluded by role'],
+      ['999', 'Unknown area code'],
+    ] as const) {
+      const out = await runToolContract(lookupCountriesTool, { query, role: 'reporter' });
+      expect(out.structuredContent).toMatchObject({
+        matches: [],
+        notice: expect.stringContaining(hint),
+      });
+      expect(JSON.stringify(out.content)).toContain(hint);
+    }
+  });
 
   it('finds a country by ISO alpha-3 code', async () => {
     const ctx = createMockContext();
@@ -466,6 +484,8 @@ describe('lookupCountriesTool', () => {
     ['U.K.', 826, 'United Kingdom'],
     ['The UK', 826, 'United Kingdom'],
     ['South-Korea', 410, 'Rep. of Korea'],
+    ['Korea, Rep.', 410, 'Rep. of Korea'],
+    ['Kingdom of the Netherlands', 528, 'Netherlands'],
   ] as const)(
     'resolves %s to %i (%s) on both surfaces without altering display spelling',
     async (query, expectedId, expectedName) => {

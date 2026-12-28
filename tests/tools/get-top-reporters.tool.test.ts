@@ -6,7 +6,6 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTopReportersTool } from '@/mcp-server/tools/definitions/get-top-reporters.tool.js';
 import {
@@ -21,6 +20,7 @@ import {
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { CountryEntry } from '@/services/comtrade-reference/types.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const META_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-meta');
 const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
@@ -76,6 +76,7 @@ beforeEach(() => {
     areas.find((area) => area.id === code),
   );
   initComtradeDataService(config, storage);
+  initComtradeMetaService(config, storage);
 });
 
 afterEach(() => {
@@ -600,10 +601,6 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
     ],
   };
 
-  beforeEach(() => {
-    initComtradeMetaService(config, storage);
-  });
-
   function stubRouted(options: {
     preview: string | object;
     getDA?: string | object | (() => Promise<Response>);
@@ -661,6 +658,25 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
     return { calls, fetchMock };
   }
 
+  it('excludes all retrieved and aggregate reporters from SITC guidance before limit, retaining 490', async () => {
+    const { calls } = stubRouted({
+      preview: { count: 2, data: [aggregate(76, 40), aggregate(842, 10)] },
+      getDA: {
+        data: [97, 975, 490, 842].map((reporterCode) => ({
+          reporterCode,
+          period: 2023,
+          classificationCode: 'S3',
+          isOriginalClassification: true,
+        })),
+      },
+    });
+    const { output, text } = await runRanking({ ...args, limit: 1 });
+    expect(output.coverageNotice).toContain('Other Asia, nes (490)');
+    expect(output.coverageNotice).not.toMatch(/USA|European Union|ASEAN/);
+    expect(text).toContain('S3 (original)');
+    expect(calls.getDA).toBe(5);
+  });
+
   it('does not falsely assert no matching reporting areas when a truncated 500-row slice filters to 0 (!truncated fold-in)', async () => {
     stubRouted({
       preview: {
@@ -673,6 +689,51 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
     expect(output.coverageNotice).not.toContain('No matching reporting areas were returned');
     expect(output.coverageNotice).not.toContain('Use comtrade_get_data_availability');
     expect(text).not.toContain('No matching reporting areas were returned');
+  });
+
+  it('keeps known HS exclusions when the optional SITC read consumes the remaining deadline', async () => {
+    vi.useFakeTimers();
+    const { calls } = stubRouted({
+      preview: { count: 1, data: [{ ...aggregate(76, 50), cmdCode: '854143' }] },
+      getDA: async () => {
+        if (calls.getDA === 1) {
+          return Response.json({
+            data: [{ reporterCode: 490, period: 2023, classificationCode: 'H5' }],
+          });
+        }
+        vi.setSystemTime(Date.now() + 52_000);
+        return Response.json({ data: [] });
+      },
+    });
+    const { output, text } = await runRanking({ ...args, cmd_code: '854143' });
+    expect(calls.getDAUrls[0]?.pathname).toBe('/public/v1/getDA/C/A/HS');
+    expect(calls.getDA).toBeGreaterThan(1);
+    expect(output.reportersInOtherEditions).toEqual([
+      { classificationCode: 'H5', reporterCodes: [490], reporterDescs: ['Other Asia, nes'] },
+    ]);
+    expect(text).toContain('490 Other Asia, nes');
+  });
+
+  it('keeps independently known HS omissions when a capped ranking cannot infer SITC gaps', async () => {
+    const { calls } = stubRouted({
+      preview: { count: 500, data: [{ ...aggregate(76, 50), cmdCode: '854143' }] },
+      getDA: {
+        data: [
+          { reporterCode: 490, period: 2023, classificationCode: 'H5' },
+          { reporterCode: 368, period: 2023, classificationCode: 'H2' },
+        ],
+      },
+    });
+    const { output, text } = await runRanking({ ...args, cmd_code: '854143' });
+    expect(output.truncated).toBe(true);
+    expect(output.reportersInOtherEditions).toEqual([
+      { classificationCode: 'H2', reporterCodes: [368], reporterDescs: [null] },
+      { classificationCode: 'H5', reporterCodes: [490], reporterDescs: ['Other Asia, nes'] },
+    ]);
+    expect(text).toContain('490 Other Asia, nes');
+    expect(text).toContain('368');
+    expect(text).not.toContain('SITC');
+    expect(calls.getDAUrls.map((url) => url.pathname)).toEqual(['/public/v1/getDA/C/A/HS']);
   });
 
   it('surfaces classificationCode and eligible reportersInOtherEditions for 854143 in 2022 (#88 repro 1)', async () => {
@@ -694,7 +755,7 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
       limit: 5,
     });
     expect(calls.preview).toBe(1);
-    expect(calls.getDA).toBe(1);
+    expect(calls.getDA).toBe(5);
     expect(calls.getDAUrls[0]?.pathname).toBe('/public/v1/getDA/C/A/HS');
     expect(calls.getDAUrls[0]?.searchParams.get('period')).toBe('2022');
     expect(output.reporters).toHaveLength(5);
@@ -740,7 +801,7 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
       cmd_code: '854143',
     });
     expect(calls.preview).toBe(1);
-    expect(calls.getDA).toBe(1);
+    expect(calls.getDA).toBe(5);
     expect(output.reporters).toEqual([
       expect.objectContaining({
         reporterCode: 268,
@@ -782,7 +843,7 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
       period: '2022',
       cmd_code: '010119',
     });
-    expect(calls.getDA).toBe(1);
+    expect(calls.getDA).toBe(5);
     const other = emptyWorld.output.reportersInOtherEditions;
     expect(other?.map((g) => g.classificationCode)).toEqual(['H2', 'H3', 'H4', 'H5', 'H6']);
     expect(other?.flatMap((g) => g.reporterCodes)).toHaveLength(168);
@@ -814,7 +875,7 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
     );
   });
 
-  it('makes 0 getDA calls for universal code 090111, unlisted code, TOTAL, SITC, and explicit H6, and forwards freqCode M for monthly periods (#88)', async () => {
+  it('checks omitted areas only on as-reported HS and forwards monthly frequency to every availability read', async () => {
     vi.useFakeTimers();
     const runPaged = async (input: z.input<typeof getTopReportersTool.input>) => {
       const pending = runRanking(input);
@@ -826,7 +887,7 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
       getDA: { data: [] },
     });
     const uRes = await runPaged({ flow_code: 'X', period: '2023', cmd_code: '090111' });
-    expect(universal.calls.getDA).toBe(0);
+    expect(universal.calls.getDA).toBe(5);
     expect(uRes.output).not.toHaveProperty('reportersInOtherEditions');
 
     const unlisted = stubRouted({
@@ -834,14 +895,14 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
       getDA: { data: [] },
     });
     await runPaged({ flow_code: 'X', period: '2023', cmd_code: '999998' });
-    expect(unlisted.calls.getDA).toBe(0);
+    expect(unlisted.calls.getDA).toBe(5);
 
     const total = stubRouted({
       preview: { count: 1, data: [{ ...aggregate(76, 50), cmdCode: 'TOTAL' }] },
       getDA: { data: [] },
     });
     await runPaged({ flow_code: 'X', period: '2023' });
-    expect(total.calls.getDA).toBe(0);
+    expect(total.calls.getDA).toBe(5);
     expect(total.calls.catalogs).toBe(0);
 
     const sitc = stubRouted({
@@ -874,17 +935,29 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
       getDA: {
         data: [
           { reporterCode: 76, period: 202201, freqCode: 'M', classificationCode: 'H6' },
-          { reporterCode: 490, period: 202201, freqCode: 'M', classificationCode: 'H5' },
+          ...[842, 490, 555].map((reporterCode) => ({
+            reporterCode,
+            period: 202201,
+            freqCode: 'M',
+            classificationCode: 'H5',
+          })),
         ],
       },
     });
     const mRes = await runPaged({ flow_code: 'X', period: '202201', cmd_code: '854143' });
-    expect(monthly.calls.getDA).toBe(1);
+    expect(monthly.calls.getDA).toBe(5);
     expect(monthly.calls.getDAUrls[0]?.pathname).toBe('/public/v1/getDA/C/M/HS');
     expect(monthly.calls.getDAUrls[0]?.searchParams.get('period')).toBe('202201');
     expect(mRes.output).toMatchObject({
-      reportersInOtherEditions: [{ classificationCode: 'H5', reporterCodes: [490] }],
+      reportersInOtherEditions: [
+        {
+          classificationCode: 'H5',
+          reporterCodes: [490, 555, 842],
+          reporterDescs: ['Other Asia, nes', null, 'USA'],
+        },
+      ],
     });
+    expect(mRes.text).toContain('490 Other Asia, nes, 555, 842 USA');
   });
 
   it('degrades cleanly on catalog/getDA failure while keeping ranks/shares, and propagates caller cancellation (#88)', async () => {
@@ -899,7 +972,7 @@ describe('HS edition coverage and !truncated fold-in (#88)', () => {
       failCatalog: 'H5.json',
     });
     const catRes = await runPaged({ flow_code: 'X', period: '2023', cmd_code: '854143' });
-    expect(failedCatalog.calls.getDA).toBe(0);
+    expect(failedCatalog.calls.getDA).toBe(5);
     expect(catRes.output.reporters).toEqual([
       expect.objectContaining({ reporterCode: 76, rank: 1, sharePercent: 100 }),
     ]);

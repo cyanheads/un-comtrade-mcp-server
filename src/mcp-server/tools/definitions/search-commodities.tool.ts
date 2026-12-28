@@ -27,7 +27,7 @@ export const searchCommoditiesTool = tool('comtrade_search_commodities', {
       .min(1, { error: QUERY_MESSAGE, abort: true })
       .refine((query) => /[\p{L}\p{N}]/u.test(query), { error: QUERY_MESSAGE })
       .describe(
-        'Keyword, partial description, or commodity code prefix. Dots, spaces, and hyphens in a code are ignored ("0901.11" finds 090111), and HS classifications (HS, H0–H6) also ignore a leading HS prefix ("HS 090111"). Text matching folds case, accents, curly quotes, Unicode dashes, and &/and, splits terms on whitespace or /, and trims edge punctuation. Examples: "motor vehicles", "8471", "coffee", "84" (HS chapter 84 = machinery).',
+        'Keyword, partial description, or commodity code prefix. Codes ignore dots, spaces and hyphens ("0901.11" finds 090111). HS classifications also ignore a leading HS prefix. Text terms split on whitespace or /. If nothing matches within the selected catalog and level, hyphens become spaces ("stainless-steel"). A phrase miss lists standalone term counts when any term matches.',
       ),
     classification: tradeClassificationSchema
       .default('HS')
@@ -162,7 +162,7 @@ export const searchCommoditiesTool = tool('comtrade_search_commodities', {
         `Aggregation level ${input.aggr_level} is invalid for ${input.classification}.`,
       );
     }
-    const results = await ref.searchCommodityCodes(
+    const { matches: results, termCounts } = await ref.searchCommodityCodes(
       input.query,
       input.classification,
       input.aggr_level,
@@ -174,8 +174,11 @@ export const searchCommoditiesTool = tool('comtrade_search_commodities', {
     const nextOffset = input.offset + page.length;
 
     if (total === 0) {
+      const hint = termCounts
+        ? ` Matches by term: ${termCounts.map(([term, count]) => `${escapeMarkdownInline(term)} (${count})`).join(', ')}.`
+        : '';
       ctx.enrich.notice(
-        `No ${input.classification} commodity codes matched "${escapeMarkdownInline(input.query)}"${input.aggr_level ? ` at aggr_level ${input.aggr_level}` : ''}. Try technical commodity terms like "soya beans", "bovine", or "photovoltaic", a shorter code prefix, or remove the aggr_level filter.`,
+        `No ${input.classification} commodity codes matched "${escapeMarkdownInline(input.query)}"${input.aggr_level ? ` at aggr_level ${input.aggr_level}` : ''}.${hint} Try technical commodity terms like "soya beans", "bovine", or "photovoltaic", a shorter code prefix, or remove the aggr_level filter.`,
       );
     } else if (page.length === 0) {
       ctx.enrich.notice(

@@ -18,6 +18,7 @@
         "MCP_TRANSPORT_TYPE": "stdio",
         "MCP_AUTH_MODE": "none",
         "NODE_ENV": "production",
+        "COMTRADE_EXPANDED_SELECTORS": "${user_config.comtrade_expanded_selectors}",
         "COMTRADE_SUBSCRIPTION_KEY": "${user_config.comtrade_subscription_key}",
         "COMTRADE_CLAMP_LIMITS": "${user_config.comtrade_clamp_limits}"
       }
@@ -31,6 +32,13 @@
   "tools_generated": true,
   "prompts_generated": true,
   "user_config": {
+    "comtrade_expanded_selectors": {
+      "type": "boolean",
+      "title": "Expand trade filters",
+      "description": "Enable partner, service code, flow and availability period lists, plus domestic, foreign and processing flows. Disable to restore scalar validation and the original goods flow codes.",
+      "default": true,
+      "required": false
+    },
     "comtrade_clamp_limits": {
       "type": "boolean",
       "title": "Clamp trade page limits",

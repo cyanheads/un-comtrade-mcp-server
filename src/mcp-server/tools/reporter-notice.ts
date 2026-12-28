@@ -48,19 +48,79 @@ export function renderReportersWithoutRecords(
 
 type TradeType = 'C' | 'S';
 
+/** Fields common to per-period gaps where an area code changed. */
+export const periodReporterFields = {
+  suggestedReporterCode: z
+    .number()
+    .optional()
+    .describe('Alternative reporter code for this period, when identified.'),
+  counterpartNotice: z
+    .string()
+    .optional()
+    .describe(
+      'Area codes and names to check for this period. A valid code does not imply published data.',
+    ),
+};
+
+/** A replacement partner is unambiguous only for a gap scoped to one partner. */
+export const periodAreaFields = {
+  ...periodReporterFields,
+  suggestedPartnerCode: z
+    .number()
+    .optional()
+    .describe('Alternative partner code for this period when the gap concerns one partner.'),
+};
+
+/**
+ * Classify each gap independently. An area that is valid for one year of a series can have a
+ * different code for every other year. Keep multiple partner suggestions paired in the notice.
+ */
+export function periodCounterparts(
+  reference: Pick<ComtradeReferenceService, 'getReporterStatus'>,
+  period: string,
+  reporterCode: number | undefined,
+  partnerCode: number | readonly number[] | undefined,
+  tradeType: TradeType,
+): { suggestedReporterCode?: number; suggestedPartnerCode?: number; counterpartNotice?: string } {
+  const partners = typeof partnerCode === 'number' ? [partnerCode] : (partnerCode ?? []);
+  const hints: string[] = [];
+  const codes: { suggestedReporterCode?: number; suggestedPartnerCode?: number } = {};
+  function check(code: number, role: 'reporter' | 'partner') {
+    if (tradeType === 'S' && role === 'partner' && code === 490) {
+      hints.push(
+        'for Taiwan services, replace partner 490 (Other Asia, nes) with partner_code 158 (Taiwan)',
+      );
+      if (partners.length === 1) codes.suggestedPartnerCode = 158;
+      return;
+    }
+    const status = reference.getReporterStatus(code, [period], role);
+    if (status.referenceStatus === 'unknown' || status.suggestedReporterCode === undefined) return;
+    if (tradeType === 'S' && status.suggestionBasis === 'published_under') return;
+    const alternative = status.suggestedReporterCode;
+    if (role === 'reporter') codes.suggestedReporterCode = alternative;
+    else if (partners.length === 1) codes.suggestedPartnerCode = alternative;
+    hints.push(
+      `for ${role} ${code} (${escapeMarkdownInline(status.name)}), try ${role}_code ${alternative} (${escapeMarkdownInline(status.suggestedReporterName)})`,
+    );
+  }
+  if (reporterCode !== undefined) check(reporterCode, 'reporter');
+  for (const code of partners) check(code, 'partner');
+  return hints.length ? { ...codes, counterpartNotice: `In ${period}, ${hints.join('; ')}.` } : {};
+}
+
 /** Why a reporter-valid code got a counterpart suggestion: out of the requested period(s), or expired when no period was requested. */
 function validityQualifier(periods?: readonly string[]): string {
   if (!periods || periods.length === 0) return 'is an expired code in UN Comtrade reference data';
   return `is not valid for the requested ${periods.length === 1 ? 'period' : 'periods'} in UN Comtrade reference data`;
 }
 
-/** The breakdown can contain an overlapping World aggregate when no partner was selected. */
+/** A list or unrestricted breakdown can include World alongside its components. */
 export function mixedPartnerBreakdownNotice(
-  partnerCode: number | undefined,
+  partnerCode: number | readonly number[] | undefined,
   records: readonly { partnerCode: number }[],
 ): string | undefined {
   if (
-    partnerCode === undefined &&
+    typeof partnerCode !== 'number' &&
     records.some((row) => row.partnerCode === 0) &&
     records.some((row) => row.partnerCode !== 0)
   ) {

@@ -27,6 +27,7 @@ import type {
   RawCountry,
   RawHsEntry,
   ReporterStatus,
+  SearchHints,
   ServiceCategoryListing,
 } from './types.js';
 import {
@@ -91,12 +92,12 @@ const COMBINING_MARKS = /\p{M}/gu;
 const SINGLE_CURLY_QUOTES = /[‘’‚‛ʼʹ′]/gu;
 const DOUBLE_CURLY_QUOTES = /[“”„‟″]/gu;
 const UNICODE_DASHES = /[\p{Pd}\u2212]/gu;
-const WHITESPACE_RUN = /\s+/gu;
+// Skip already-normalized single spaces in long descriptions and queries.
+const WHITESPACE_RUN = /\s{2,}|[^\S ]/gu;
 const NON_ALNUM_RUN = /[^\p{L}\p{N}]+/gu;
 const WHOLE_WORD_ST = /(?<![\p{L}\p{N}])st(?![\p{L}\p{N}])(?:\.(?![\p{L}\p{N}]))?/gu;
 const DOTTED_INITIALISM = /^[\p{L}\p{N}](?:\.[\p{L}\p{N}])+\.?$/u;
 const COUNTRY_STOP_WORDS = new Set(['and', 'the']);
-const CATALOG_TERM_SEPARATORS = /[\s/]+/u;
 const HS_CLASSIFICATIONS = new Set<string>(['HS', ...HS_EDITIONS]);
 
 type CatalogCodeMode = 'none' | 'goods' | 'hs';
@@ -136,6 +137,7 @@ function foldCountryName(text: string): string {
     .replace(NON_ALNUM_RUN, ' ')
     .trim();
   if (expanded === '') return '';
+  if (!/\b(?:and|the)\b/u.test(expanded)) return expanded;
   return expanded
     .split(' ')
     .filter((word) => !COUNTRY_STOP_WORDS.has(word))
@@ -274,6 +276,85 @@ const COUNTRY_ALIASES = new Map(
 const PUBLISHED_UNDER = new Map([
   [158, 490], // Taiwan, Province of China → Other Asia, nes
 ]);
+
+/** Never drop political qualifiers. Short forms lacking "of" get their own full alias. */
+const OFFICIAL_NAMES = new Map<string, number>([
+  ['Republic of Congo', 178],
+  ['Congo Rep.', 178],
+  ['Congo Dem. Rep.', 180],
+  ['Korea Rep.', 410],
+  ["Korea Dem. People's Rep.", 408],
+  ["People's Republic of China", 156],
+  ['Republic of China', 158],
+  ['Islamic Republic of Iran', 364],
+  ['Iran Islamic Rep.', 364],
+  ['Lao PDR', 418],
+  ['Slovak Republic', 703],
+  ['Kyrgyz Republic', 417],
+  ['Arab Republic of Egypt', 818],
+  ['Egypt Arab Rep.', 818],
+  ['Venezuela RB', 862],
+  ['Bolivarian Republic of Venezuela', 862],
+  ['Republic of Yemen', 887],
+  ['Yemen Rep.', 887],
+  ['Republic of North Macedonia', 807],
+  ['Kingdom of the Netherlands', 528],
+  ['Syrian Arab Republic', 760],
+  ['Federated States of Micronesia', 583],
+  ['Micronesia Fed. Sts.', 583],
+  ['Cocos (Keeling) Islands', 166],
+  ['United Kingdom of Great Britain and Northern Ireland', 826],
+  ['United States Virgin Islands', 850],
+  ['Virgin Islands (U.S.)', 850],
+  ['Sint Maarten (Dutch part)', 534],
+  ['Bonaire, Sint Eustatius and Saba', 535],
+  ['French Southern Territories', 260],
+  ['British Indian Ocean Territory', 86],
+  ['West Bank and Gaza', 275],
+  ['Federal Republic of Somalia', 706],
+  ['Somalia Fed. Rep.', 706],
+  ['Puerto Rico (US)', 630],
+  ['Nauru', 520],
+  ['Saint Helena, Ascension and Tristan da Cunha', 654],
+  ['Svalbard and Jan Mayen', 744],
+]);
+
+/** Complete names only. Repeated words stay repeated, and a name never borrows from a note. */
+function officialWords(folded: string): string {
+  return folded
+    .replace(/\brep\b/gu, 'republic')
+    .replace(/\bdem\b/gu, 'democratic')
+    .replace(/\bfed\b/gu, 'federal')
+    .replace(/\bpeoples\b/gu, 'people s');
+}
+
+function wordKey(words: string): string {
+  return words.split(' ').sort().join(' ');
+}
+
+/** Bound query sorting by the longest actual name in the index. */
+function officialNameIndex(entries: Iterable<CountryEntry>) {
+  const names = new Map<string, Set<number>>();
+  let maxLength = 0;
+  function add(name: string, code: number) {
+    const words = officialWords(foldCountryName(normalizeCountryText(name)));
+    maxLength = Math.max(maxLength, words.length);
+    const key = wordKey(words);
+    const codes = names.get(key);
+    if (codes) codes.add(code);
+    else names.set(key, new Set([code]));
+  }
+  for (const entry of entries) {
+    add(entry.name, entry.id);
+    if (entry.note) add(entry.note, entry.id);
+  }
+  for (const [name, code] of COUNTRY_ALIASES) add(name, code);
+  for (const [name, code] of OFFICIAL_NAMES) add(name, code);
+  return (query: string) => {
+    if (query.length > maxLength) return;
+    return names.get(wordKey(officialWords(query)));
+  };
+}
 
 /**
  * Lookup rank: 0 when an alias key, ISO code, name, or note equals the query; 1 when a name or
@@ -446,32 +527,35 @@ function hasWholeWordMatch(text: string, needle: string, from: number): boolean 
  * as typed. Any-order term matching splits on whitespace and `/`, trims edge punctuation, drops
  * empty terms, and also runs for a single word when edge punctuation was trimmed.
  */
-function rankCatalogMatches<T extends { id: string; text: string }>(
-  entries: Iterable<T>,
-  query: string,
-  codeMode: CatalogCodeMode = 'none',
-): T[] {
-  const typed = foldCatalogText(query);
-  if (typed === '') return [];
+function catalogQuery(typed: string, codeMode: CatalogCodeMode) {
   const trimmedTyped = trimEdgePunctuation(typed);
   const normalizedCode =
     codeMode !== 'none' && trimmedTyped !== ''
       ? codeFromCodeLikeQuery(trimmedTyped, codeMode === 'hs')
       : undefined;
   const code = normalizedCode ?? trimmedTyped;
-  const rawParts = normalizedCode === undefined ? typed.split(CATALOG_TERM_SEPARATORS) : [];
-  const trimmedTerms: string[] = [];
-  let trimmedEdge = false;
-  for (const part of rawParts) {
-    const trimmed = trimEdgePunctuation(part);
-    if (trimmed !== part) trimmedEdge = true;
-    if (trimmed !== '') trimmedTerms.push(trimmed);
+  // foldCatalogText has already collapsed whitespace. Split on a literal even for long inputs.
+  const distinct = new Set<string>();
+  if (
+    normalizedCode === undefined &&
+    (typed !== trimmedTyped || typed.includes(' ') || typed.includes('/'))
+  ) {
+    for (const part of new Set(typed.replaceAll('/', ' ').split(' '))) {
+      const term = trimEdgePunctuation(part);
+      if (term) distinct.add(term);
+    }
   }
-  const terms =
-    trimmedTerms.length > 1 || (trimmedTerms.length === 1 && (trimmedEdge || rawParts.length > 1))
-      ? [...new Set(trimmedTerms)]
-      : [];
+  const terms = [...distinct];
   const longestTerm = terms.reduce((length, term) => Math.max(length, term.length), 0);
+  return { typed, code, terms, longestTerm, codeLike: normalizedCode !== undefined };
+}
+
+/** Each bucket is stable, including the retry with dashes replaced by spaces. */
+function rankedScan<T extends { id: string; text: string }>(
+  entries: Iterable<T>,
+  { code, typed, terms, longestTerm }: ReturnType<typeof catalogQuery>,
+  counts?: ReturnType<typeof standaloneCounts>,
+): T[] {
   const tiers: [T[], T[], T[], T[], T[]] = [[], [], [], [], []];
   for (const entry of entries) {
     const id = entry.id.toLowerCase();
@@ -490,16 +574,122 @@ function rankCatalogMatches<T extends { id: string; text: string }>(
         terms.every((term) => description.includes(term))
       ) {
         tiers[4].push(entry);
+      } else {
+        counts?.visit(id, description);
       }
     }
   }
   return tiers.flat();
 }
 
+/**
+ * A query trie for long lists. Starting at each description character costs at most the
+ * remaining length of the catalog field, independent of how many terms the caller sent.
+ */
+interface TermNode {
+  children?: Map<number, TermNode>;
+  matches?: Set<number>;
+}
+
+function indexTerm(root: TermNode, word: string, index: number): void {
+  let node = root;
+  for (let i = 0; i < word.length; i++) {
+    const unit = word.charCodeAt(i);
+    node.children ??= new Map();
+    let child = node.children.get(unit);
+    if (!child) {
+      child = {};
+      node.children.set(unit, child);
+    }
+    node = child;
+  }
+  node.matches ??= new Set();
+  node.matches.add(index);
+}
+
+function collectTerms(root: TermNode, text: string, start: number, found: Set<number>): void {
+  let node = root;
+  for (let i = start; i < text.length; i++) {
+    const child = node.children?.get(text.charCodeAt(i));
+    if (!child) return;
+    node = child;
+    if (node.matches) for (const index of node.matches) found.add(index);
+  }
+}
+
+/** A term counts once per row even if it occurs in both the code and description. */
+function standaloneCounts(terms: string[], mode: CatalogCodeMode) {
+  const counters = terms.map((term) => {
+    const code = mode === 'none' ? undefined : codeFromCodeLikeQuery(term, mode === 'hs');
+    const parts =
+      !code && term.includes('-')
+        ? [...new Set(term.split('-').map(trimEdgePunctuation).filter(Boolean))]
+        : [];
+    return { term, code: code ?? term, parts, hits: 0, retryHits: 0 };
+  });
+  // Native substring checks are cheaper for short phrases. For longer ones, index the
+  // queries and verify only candidates with a literal, prefix or first-fragment hit.
+  const texts: TermNode = {};
+  const codes: TermNode = {};
+  const candidates = new Set<number>();
+  const indexed = counters.length > 8;
+  for (const [index, count] of counters.entries()) {
+    if (indexed) {
+      indexTerm(texts, count.term, index);
+      indexTerm(codes, count.code, index);
+      if (count.parts[0]) indexTerm(texts, count.parts[0], index);
+    } else candidates.add(index);
+  }
+  return {
+    visit(id: string, description: string) {
+      if (indexed) {
+        candidates.clear();
+        collectTerms(codes, id, 0, candidates);
+        for (let i = 0; i < description.length; i++)
+          collectTerms(texts, description, i, candidates);
+      }
+      for (const index of candidates) {
+        const count = counters[index];
+        if (!count) continue;
+        if (id.startsWith(count.code) || description.includes(count.term)) count.hits++;
+        else if (count.parts.length && count.parts.every((part) => description.includes(part))) {
+          count.retryHits++;
+        }
+      }
+    },
+    hints(): SearchHints {
+      if (!counters.some((c) => c.hits || c.retryHits)) return {};
+      return { termCounts: counters.map((c) => [c.term, c.hits || c.retryHits]) };
+    },
+  };
+}
+
+/** Retry only a complete miss in the caller's scope. Paging comes after both scans. */
+function rankCatalogMatches<T extends { id: string; text: string }>(
+  entries: ReadonlyMap<string, T> | readonly T[],
+  query: string,
+  codeMode: CatalogCodeMode = 'none',
+  hints?: SearchHints,
+): T[] {
+  const typed = foldCatalogText(query);
+  if (!typed) return [];
+  const original = catalogQuery(typed, codeMode);
+  const counts =
+    hints && original.terms.length > 1 ? standaloneCounts(original.terms, codeMode) : undefined;
+  let matches = rankedScan(entries.values(), original, counts);
+  if (!matches.length && !original.codeLike && typed.includes('-')) {
+    const spaced = typed.replaceAll('-', ' ').replace(WHITESPACE_RUN, ' ').trim();
+    if (spaced) matches = rankedScan(entries.values(), catalogQuery(spaced, codeMode));
+  }
+  if (!matches.length && hints && counts) Object.assign(hints, counts.hints());
+  return matches;
+}
+
 /** Indexes all UN Comtrade reference data in memory for fast lookups. */
 export class ComtradeReferenceService {
   /** Combined country/area map keyed by M49 numeric code. */
   private countriesByCode = new Map<number, CountryEntry>();
+  private officialNames?: ReturnType<typeof officialNameIndex>;
   /** Codes listed in partnerAreas.json; Reporters.json also carries reporter-only codes (EU 97, ASEAN 975). */
   private partnerCodes = new Set<number>();
   /** Default HS.json discovery catalog; not an authoritative historical-edition lookup. */
@@ -596,6 +786,11 @@ export class ComtradeReferenceService {
   /** Look up a country/area by M49 numeric code. */
   getCountryByCode(code: number): CountryEntry | undefined {
     return this.countriesByCode.get(code);
+  }
+
+  /** Whether partnerAreas.json lists this code, independently of reporter eligibility. */
+  isPartnerCode(code: number): boolean {
+    return this.partnerCodes.has(code);
   }
 
   /**
@@ -847,14 +1042,20 @@ export class ComtradeReferenceService {
     classification: string,
     aggrLevel?: number,
     signal?: AbortSignal,
-  ): Promise<CommodityCode[]> {
+  ): Promise<SearchHints & { matches: CommodityCode[] }> {
     signal?.throwIfAborted();
-    const atLevel = (entry: CommodityCode) =>
-      aggrLevel === undefined || entry.aggrLevel === aggrLevel;
-    if (classification === 'HS') return this.searchHsCodes(query).filter(atLevel);
-    const codes = await this.getCommodityCodes(classification, signal);
+    const codes =
+      classification === 'HS'
+        ? this.hsByCode
+        : await this.getCommodityCodes(classification, signal);
+    const scope =
+      aggrLevel === undefined
+        ? codes
+        : [...codes.values()].filter((entry) => entry.aggrLevel === aggrLevel);
     const codeMode: CatalogCodeMode = HS_CLASSIFICATIONS.has(classification) ? 'hs' : 'goods';
-    return rankCatalogMatches(codes.values(), query, codeMode).filter(atLevel);
+    const hints: SearchHints = {};
+    const matches = rankCatalogMatches<CommodityCode>(scope, query, codeMode, hints);
+    return { matches, ...hints };
   }
 
   /** Lazily load quantity units within a ten-second deadline. Unknown codes remain absent; -1 explicitly means unavailable. */
@@ -907,9 +1108,22 @@ export class ComtradeReferenceService {
   async getServiceCategories(
     query?: string,
     signal?: AbortSignal,
+    parentCode?: string,
   ): Promise<ServiceCategoryListing> {
     signal?.throwIfAborted();
-    const categories = query ? this.searchEbopsCategories(query) : this.getAllEbopsCategories();
+    const categories = this.getAllEbopsCategories();
+    const parent = parentCode?.toUpperCase();
+    function scoped<T extends EbopsCategory & { ebParent?: string }>(rows: T[]) {
+      // Either TOTAL (combined EB) or 200 (EB10) selects EB10's top level.
+      const scope = parent
+        ? rows.filter(
+            (row) => row.parent?.toUpperCase() === parent || row.ebParent?.toUpperCase() === parent,
+          )
+        : rows;
+      const hints: SearchHints = {};
+      const categories = query ? rankCatalogMatches(scope, query, 'none', hints) : scope;
+      return { categories, ...hints };
+    }
     const loads = await Promise.all(
       EB_SCHEMES.map((scheme) =>
         this.getEbSchemeCatalog(scheme, signal).then(
@@ -934,24 +1148,26 @@ export class ComtradeReferenceService {
           },
         }),
       );
-      return { status: 'untagged', categories, unavailableCatalogs };
+      return { status: 'untagged', ...scoped(categories), unavailableCatalogs };
     }
     const catalogs = loads.flatMap((load) => ('catalog' in load ? [load] : []));
     return {
       status: 'tagged',
-      categories: categories.map((category) => {
-        const schemes = catalogs
-          .filter(({ catalog }) => catalog.has(category.id))
-          .map(({ scheme }) => scheme);
-        const ebParent = category.parent;
-        if (ebParent === undefined || this.ebopsByCode.has(ebParent)) {
-          return { ...category, schemes };
-        }
-        const parent = catalogs
-          .map(({ catalog }) => catalog.get(category.id)?.parent)
-          .find((candidate) => candidate !== undefined && this.ebopsByCode.has(candidate));
-        return parent ? { ...category, parent, ebParent, schemes } : { ...category, schemes };
-      }),
+      ...scoped(
+        categories.map((category) => {
+          const schemes = catalogs
+            .filter(({ catalog }) => catalog.has(category.id))
+            .map(({ scheme }) => scheme);
+          const ebParent = category.parent;
+          if (ebParent === undefined || this.ebopsByCode.has(ebParent)) {
+            return { ...category, schemes };
+          }
+          const parent = catalogs
+            .map(({ catalog }) => catalog.get(category.id)?.parent)
+            .find((candidate) => candidate !== undefined && this.ebopsByCode.has(candidate));
+          return parent ? { ...category, parent, ebParent, schemes } : { ...category, schemes };
+        }),
+      ),
     };
   }
 
@@ -983,9 +1199,47 @@ export class ComtradeReferenceService {
    * alone) matches nothing.
    */
   searchCountries(query: string, roleFilter?: 'reporter' | 'partner' | 'any'): CountryMatch[] {
+    const trimmed = query.trim();
+    const numeric = /^\d{1,3}$/.test(trimmed);
+    const direct = new Map<CountryEntry, CountryMatchTier>();
+    if (numeric) {
+      const entry = this.countriesByCode.get(Number(trimmed));
+      if (!entry) return [];
+      direct.set(entry, 0);
+    } else {
+      this.matchCountryNames(trimmed, direct);
+    }
+    const { tiers, standsInFor } = this.withPulledInEntries(direct);
+    if (numeric) {
+      for (const entry of tiers.keys()) {
+        if (!direct.has(entry) && !standsInFor.has(entry)) tiers.set(entry, 1);
+      }
+    }
+    const today = todayIso();
+    return Array.from(tiers)
+      .filter(
+        ([entry]) =>
+          (roleFilter !== 'reporter' || entry.validAsReporter) &&
+          (roleFilter !== 'partner' || this.isPartnerCode(entry.id)),
+      )
+      .sort(
+        ([a, tierA], [b, tierB]) =>
+          tierA - tierB ||
+          Number(b.validAsReporter) - Number(a.validAsReporter) ||
+          Number(isExpired(a, today)) - Number(isExpired(b, today)) ||
+          a.name.localeCompare(b.name) ||
+          a.id - b.id,
+      )
+      .map(([entry]) => {
+        const source = standsInFor.get(entry);
+        return source ? { ...entry, standsInFor: source } : entry;
+      });
+  }
+
+  private matchCountryNames(query: string, direct: Map<CountryEntry, CountryMatchTier>): void {
     const q = normalizeCountryText(query);
     // Every name contains the empty string, so an empty key would match the whole catalog.
-    if (q === '') return [];
+    if (q === '') return;
     const dottedCode = dottedInitialismCode(q);
     const exactQuery = dottedCode ?? q;
     const afterThe = dottedCode === undefined ? stripLeadingThe(q) : undefined;
@@ -995,7 +1249,6 @@ export class ComtradeReferenceService {
         : undefined;
     // Bare ST is an ISO-2 query with its original name and note substring matches.
     const nameQuery = dottedCode ?? (q === 'st' ? '' : foldCountryName(q));
-    const direct = new Map<CountryEntry, CountryMatchTier>();
     for (const entry of this.countriesByCode.values()) {
       const tier = countryMatchTier(
         entry,
@@ -1010,27 +1263,27 @@ export class ComtradeReferenceService {
       COUNTRY_ALIASES.get(exactQuery) ??
       (nameQuery !== '' ? COUNTRY_ALIASES.get(nameQuery) : undefined);
     const aliasTarget = aliasCode === undefined ? undefined : this.countriesByCode.get(aliasCode);
-    if (aliasTarget && ![...direct.values()].includes(0)) direct.set(aliasTarget, 0);
-    const { tiers, standsInFor } = this.withPulledInEntries(direct);
-    const today = todayIso();
-    return Array.from(tiers)
-      .filter(
-        ([entry]) =>
-          (roleFilter !== 'reporter' || entry.validAsReporter) &&
-          (roleFilter !== 'partner' || this.partnerCodes.has(entry.id)),
-      )
-      .sort(
-        ([a, tierA], [b, tierB]) =>
-          tierA - tierB ||
-          Number(b.validAsReporter) - Number(a.validAsReporter) ||
-          Number(isExpired(a, today)) - Number(isExpired(b, today)) ||
-          a.name.localeCompare(b.name) ||
-          a.id - b.id,
-      )
-      .map(([entry]) => {
-        const source = standsInFor.get(entry);
-        return source ? { ...entry, standsInFor: source } : entry;
-      });
+    if ([...direct.values()].includes(0)) return;
+    if (aliasTarget) {
+      direct.set(aliasTarget, 0);
+      return;
+    }
+    if (!nameQuery || dottedCode) return;
+    // Keep parent reporters from coverage notes. The two Congos are distinct reporting areas.
+    const congo = nameQuery === 'republic of congo' || nameQuery === 'rep of congo';
+    if (
+      direct.size &&
+      !congo &&
+      nameQuery !== 'puerto rico us' &&
+      nameQuery !== 'svalbard jan mayen'
+    )
+      return;
+    this.officialNames ??= officialNameIndex(this.countriesByCode.values());
+    if (congo) direct.clear();
+    for (const code of this.officialNames(nameQuery) ?? []) {
+      const entry = this.countriesByCode.get(code);
+      if (entry) direct.set(entry, 0);
+    }
   }
 
   /**
@@ -1067,12 +1320,12 @@ export class ComtradeReferenceService {
    * hyphenated code ("0901.11") compares without its separators.
    */
   searchHsCodes(query: string): HsCode[] {
-    return rankCatalogMatches(this.hsByCode.values(), query, 'hs');
+    return rankCatalogMatches(this.hsByCode, query, 'hs');
   }
 
   /** Search EBOPS categories by keyword or code, ranked by `rankCatalogMatches`; codes keep dots. */
   searchEbopsCategories(query: string): EbopsCategory[] {
-    return rankCatalogMatches(this.ebopsByCode.values(), query);
+    return rankCatalogMatches(this.ebopsByCode, query);
   }
 
   /**

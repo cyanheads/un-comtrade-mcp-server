@@ -2,7 +2,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as serverConfig from '@/config/server-config.js';
 import { getServicesTradeTool } from '@/mcp-server/tools/definitions/get-services-trade.tool.js';
@@ -13,8 +13,13 @@ import {
   getComtradeDataService,
   initComtradeDataService,
 } from '@/services/comtrade-data/comtrade-data-service.js';
+import {
+  ComtradeMetaService,
+  initComtradeMetaService,
+} from '@/services/comtrade-meta/comtrade-meta-service.js';
 import { initComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import { readTradeTable } from '../fixtures/read-trade-table.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const { add } = vi.hoisted(() => ({ add: vi.fn() }));
 vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
@@ -45,12 +50,48 @@ function textOf(result: Awaited<ReturnType<typeof runToolContract>>): string {
 beforeEach(() => {
   initComtradeDataService(config, storage);
   initComtradeReferenceService(config, storage);
+  initComtradeMetaService(config, storage);
+  vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
   add.mockClear();
 });
 
 afterEach(() => {
   getComtradeDataService().dispose();
   vi.restoreAllMocks();
+});
+
+it('keeps exact unit values and flow identity in both shared fields and paged rows', async () => {
+  const rows = ['M', 'X'].map((flowCode) => ({
+    ...record,
+    flowCode,
+    primaryValue: 390098115,
+    netWgt: 60782010,
+  }));
+  vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockResolvedValue({
+    records: rows,
+    totalCount: 2,
+    truncated: false,
+  });
+  const expected = rows.map((r) => ({ ...r, unitValueUsdPerKg: 6.417986423943532 }));
+  for (const [offset, limit] of [
+    [0, 2],
+    [1, 1],
+    [2, 1],
+  ] as const) {
+    const result = await runToolContract(getTradeFlowsTool, {
+      reporter_code: 842,
+      flow_code: ['X', 'M'],
+      period: ['2023'],
+      offset,
+      limit,
+    });
+    expect(result.structuredContent).toMatchObject({
+      records: expected.slice(offset, offset + limit),
+    });
+    expect(result.structuredContent).not.toHaveProperty('flowsWithoutRecords');
+    if (offset < 2)
+      expect(readTradeTable(textOf(result))).toEqual(expected.slice(offset, offset + limit));
+  }
 });
 
 describe.each([getTradeFlowsTool, getServicesTradeTool])('$name', (tool) => {

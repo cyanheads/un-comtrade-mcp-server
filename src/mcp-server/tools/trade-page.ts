@@ -8,6 +8,31 @@ const PAGE_CAP = 1_000;
 const DEFAULT_LIMIT = 25;
 const maximum = () => (clampTradeLimits() ? undefined : PAGE_CAP);
 
+/** A missing direction or subflow across all served periods, independent of the current page. */
+export const flowsWithoutRecordsSchema = z
+  .array(z.string())
+  .optional()
+  .describe(
+    'Requested flows with no records across completed periods. Omitted for capped or failed retrievals.',
+  );
+
+/** Display the same list of missing flows as structuredContent. */
+export function renderFlowsWithoutRecords(codes: string[] | undefined): string {
+  return codes ? `**Flows without records:** ${codes.join(', ')}.` : '';
+}
+
+/** Check the complete response before slicing. An empty subflow need not mean missing data. */
+export function flowCoverage(
+  requested: readonly string[],
+  records: readonly { flowCode: string }[],
+  notices: string[],
+) {
+  const found = new Set(records.map((row) => row.flowCode));
+  const missing = requested.filter((code) => !found.has(code));
+  if (missing.length) notices.push('An available dataset need not publish every flow or subflow.');
+  return missing;
+}
+
 /** Inputs shared by the goods and services breakdown tools. */
 export const tradePageInput = {
   limit: z

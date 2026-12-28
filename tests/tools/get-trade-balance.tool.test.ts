@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { getTradeBalanceTool } from '@/mcp-server/tools/definitions/get-trade-balance.tool.js';
 import {
@@ -14,12 +14,16 @@ import {
   getComtradeDataService,
   initComtradeDataService,
 } from '@/services/comtrade-data/comtrade-data-service.js';
-import { initComtradeMetaService } from '@/services/comtrade-meta/comtrade-meta-service.js';
+import {
+  ComtradeMetaService,
+  initComtradeMetaService,
+} from '@/services/comtrade-meta/comtrade-meta-service.js';
 import {
   ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
 const META_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-meta');
@@ -56,9 +60,13 @@ describe('getTradeBalanceTool', () => {
   let fetchMock: MockInstance<ComtradeDataService['fetchTradeData']>;
 
   beforeEach(() => {
+    // Exercise independent sides even for small selections. Combined reads use trade-selections.test.ts.
+    vi.spyOn(ComtradeDataService.prototype, 'balanceRequestsPerPeriod').mockReturnValue(2);
     initComtradeDataService(mockConfig, mockStorage);
     // An unloaded index classifies every code as unknown, so empty results stay no_data.
     initComtradeReferenceService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+    vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
     fetchMock = vi
       .spyOn(ComtradeDataService.prototype, 'fetchTradeData')
       .mockImplementation(({ flowCode }: { flowCode: string }) =>
@@ -923,8 +931,11 @@ describe('getTradeBalanceTool partner-only reporters and frequency inference', (
   ]);
   let fetchMock: MockInstance<ComtradeDataService['fetchTradeData']>;
   beforeEach(() => {
+    vi.spyOn(ComtradeDataService.prototype, 'balanceRequestsPerPeriod').mockReturnValue(2);
     initComtradeDataService(mockConfig, mockStorage);
     initComtradeReferenceService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+    vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
     vi.spyOn(ComtradeReferenceService.prototype, 'getReporterStatus').mockImplementation(
       (code) => statuses.get(code) ?? { referenceStatus: 'unknown' },
     );
@@ -1245,9 +1256,12 @@ describe('getTradeBalanceTool on the keyless data service', () => {
   let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(ComtradeDataService.prototype, 'balanceRequestsPerPeriod').mockReturnValue(2);
     vi.useFakeTimers();
     initComtradeDataService(mockConfig, mockStorage);
     initComtradeReferenceService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+    vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
     fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new Error('Unexpected live fetch'));
     vi.stubGlobal('fetch', fetchMock);
   });
@@ -1638,6 +1652,7 @@ describe('getTradeBalanceTool HS edition diagnosis (#89)', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(ComtradeDataService.prototype, 'balanceRequestsPerPeriod').mockReturnValue(2);
     vi.useFakeTimers();
     initComtradeDataService(mockConfig, mockStorage);
     initComtradeReferenceService(mockConfig, mockStorage);
@@ -1699,6 +1714,62 @@ describe('getTradeBalanceTool HS edition diagnosis (#89)', () => {
     await vi.runAllTimersAsync();
     return pending;
   }
+
+  it.each([{ period: ['1985'] }, { period: ['1985', '2022'] }])(
+    'checks only missing HS TOTAL periods for $period across partners, including no_data',
+    async ({ period }) => {
+      const { calls } = stubRouted({
+        preview: (url) =>
+          Response.json(
+            url.searchParams.get('period') === '2022'
+              ? {
+                  count: 1,
+                  data: [
+                    {
+                      reporterCode: 842,
+                      partnerCode: 0,
+                      flowCode: url.searchParams.get('flowCode'),
+                      period: 2022,
+                      classificationCode: 'H6',
+                      cmdCode: 'TOTAL',
+                      primaryValue: 100,
+                      motCode: 0,
+                      customsCode: 'C00',
+                      partner2Code: 0,
+                    },
+                  ],
+                }
+              : { count: 0, data: [] },
+          ),
+        getDA: (url) =>
+          Response.json({
+            data: url.pathname.endsWith('/SS')
+              ? [
+                  {
+                    reporterCode: 842,
+                    reporterDesc: 'USA',
+                    period: 1985,
+                    classificationCode: 'S2',
+                    isOriginalClassification: true,
+                  },
+                ]
+              : [],
+          }),
+      });
+      const result = await run({ reporter_code: 842, partner_code: [0, 276], period });
+      const message = expect.stringContaining('USA (842) 1985');
+      if (period.length === 1)
+        expect(result.structuredContent).toMatchObject({
+          error: { message, data: { reason: 'no_data' } },
+        });
+      else expect(result.structuredContent).toMatchObject({ notice: message });
+      expect(JSON.stringify(result.content)).toContain('S2 (original)');
+      expect(calls.getDAUrls.map((url) => url.searchParams.get('period'))).toEqual([
+        '1985',
+        '1985',
+      ]);
+    },
+  );
 
   it('explains HS edition mismatch in no_data message and recovery hint for China 2022 854140, with #91 partner hint first and 0 getDA for partner-only reporter (#89)', async () => {
     const getda156 = readMetaFixture('getDA-C-A-HS-156-2021-2022.json');

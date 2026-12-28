@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTradeFlowsTool } from '@/mcp-server/tools/definitions/get-trade-flows.tool.js';
 import {
@@ -25,6 +25,7 @@ import {
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
 import { readTradeTable } from '../fixtures/read-trade-table.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
 const META_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-meta');
@@ -508,6 +509,8 @@ describe('getTradeFlowsTool reporter coverage and frequency inference', () => {
   beforeEach(() => {
     initComtradeDataService(mockConfig, mockStorage);
     initComtradeReferenceService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+    vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
     vi.spyOn(ComtradeReferenceService.prototype, 'getReporterStatus').mockImplementation(
       (code) => REPORTER_STATUSES.get(code) ?? { referenceStatus: 'unknown' },
     );
@@ -845,6 +848,8 @@ describe('getTradeFlowsTool on the keyless data service', () => {
     vi.useFakeTimers();
     initComtradeDataService(mockConfig, mockStorage);
     initComtradeReferenceService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+    vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
     fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new Error('Unexpected live fetch'));
     vi.stubGlobal('fetch', fetchMock);
   });
@@ -1496,6 +1501,55 @@ describe('getTradeFlowsTool HS edition diagnosis (#89) and all-reporters notice 
     return { calls, fetchMock };
   }
 
+  it('diagnoses missing HS totals in completed periods before paging and excludes other reporter-period pairs', async () => {
+    const { calls } = stubRouted({
+      preview: (url) =>
+        Response.json(
+          url.searchParams.get('period') === '2022'
+            ? {
+                count: 1,
+                data: [
+                  {
+                    ...RECORD_USA_DEU,
+                    period: 2022,
+                    reporterCode: 842,
+                    cmdCode: 'TOTAL',
+                    classificationCode: 'H6',
+                    motCode: 0,
+                    customsCode: 'C00',
+                    partner2Code: 0,
+                  },
+                ],
+              }
+            : { count: 0, data: [] },
+        ),
+      getDA: (url) =>
+        Response.json({
+          data: url.pathname.endsWith('/SS')
+            ? [1985, 2022, 1986].map((period) => ({
+                reporterCode: 842,
+                reporterDesc: 'USA',
+                classificationCode: 'S2',
+                isOriginalClassification: true,
+                period,
+              }))
+            : [],
+        }),
+    });
+    const result = await run({
+      reporter_code: 842,
+      flow_code: 'X',
+      period: ['1985', '2022'],
+      offset: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      records: [],
+      notice: expect.stringContaining('USA (842) 1985'),
+    });
+    expect(textOf(result)).toContain('S2 (original)');
+    expect(calls.getDAUrls.map((url) => url.searchParams.get('period'))).toEqual(['1985', '1985']);
+  });
+
   it('explains HS edition mismatch for empty China 2022 854140, replaces availability pointer, and keeps #91 partner hint first (#89)', async () => {
     const getda156 = readMetaFixture('getDA-C-A-HS-156-2021-2022.json');
     const { calls } = stubRouted({
@@ -1683,7 +1737,7 @@ describe('getTradeFlowsTool HS edition diagnosis (#89) and all-reporters notice 
     expect(mNotice).not.toContain('comtrade_get_data_availability');
   });
 
-  it('keeps today text with 0 getDA for TOTAL, AG selectors, SITC, BEC, and explicit H6, and keeps availability for 090111, no-dataset period, or getDA/catalog failure while propagating cancellation (#89)', async () => {
+  it('checks coverage for HS TOTAL and AG only, preserving recovery and cancellation on catalog failures', async () => {
     const getda156 = readMetaFixture('getDA-C-A-HS-156-2021-2022.json');
     const routed = stubRouted({
       preview: () => Response.json({ count: 0, data: [] }),
@@ -1721,7 +1775,10 @@ describe('getTradeFlowsTool HS edition diagnosis (#89) and all-reporters notice 
         'Use comtrade_get_data_availability to check if data exists for this period.',
       );
     }
-    expect(routed.calls.getDA).toBe(0);
+    expect(routed.calls.getDAUrls.map((url) => url.pathname)).toEqual([
+      '/public/v1/getDA/C/A/HS',
+      '/public/v1/getDA/C/A/HS',
+    ]);
 
     // Code listed in H6 (090111) -> keeps availability pointer
     const listed = await run({
@@ -1731,7 +1788,7 @@ describe('getTradeFlowsTool HS edition diagnosis (#89) and all-reporters notice 
       period: ['2022'],
       cmd_code: ['090111'],
     });
-    expect(routed.calls.getDA).toBe(1);
+    expect(routed.calls.getDA).toBe(3);
     expect((listed.structuredContent as { notice?: string }).notice).toContain(
       'Use comtrade_get_data_availability to check if data exists for this period.',
     );
@@ -1796,7 +1853,7 @@ describe('getTradeFlowsTool HS edition diagnosis (#89) and all-reporters notice 
     });
   });
 
-  it('adds one subset-edition notice with 0 getDA when reporter_code is omitted, omits it on universal code or catalog failure, and propagates cancellation (#88)', async () => {
+  it('checks all areas for SITC independently of subset-edition notices and propagates cancellation (#88)', async () => {
     const subset = stubRouted({
       preview: (url) =>
         Response.json({
@@ -1823,20 +1880,26 @@ describe('getTradeFlowsTool HS edition diagnosis (#89) and all-reporters notice 
       period: ['2022'],
       cmd_code: ['854143'],
     });
-    expect(subset.calls.getDA).toBe(0);
+    expect(subset.calls.getDAUrls.map((url) => url.pathname.split('/').at(-1))).toEqual([
+      'HS',
+      'S1',
+      'S2',
+      'S3',
+      'S4',
+    ]);
     const subsetNotice = (subsetRes.structuredContent as { notice?: string }).notice ?? '';
     expect(subsetNotice).toContain('H6');
     expect(subsetNotice).toContain('other HS editions');
     expect(textOf(subsetRes)).toContain(subsetNotice);
 
-    // Universal code 090111 -> no notice, 0 getDA
+    // Universal codes still require a check for SITC-only reporters.
     const universalRes = await run({
       partner_code: 0,
       flow_code: 'X',
       period: ['2022'],
       cmd_code: ['090111'],
     });
-    expect(subset.calls.getDA).toBe(0);
+    expect(subset.calls.getDA).toBe(10);
     expect((universalRes.structuredContent as { notice?: string }).notice).toBeUndefined();
 
     // Catalog failure -> trade data returns, notice omitted
@@ -1868,7 +1931,7 @@ describe('getTradeFlowsTool HS edition diagnosis (#89) and all-reporters notice 
       period: ['2022'],
       cmd_code: ['854143'],
     });
-    expect(failed.calls.getDA).toBe(0);
+    expect(failed.calls.getDA).toBe(5);
     expect(failRes.isError).not.toBe(true);
     expect((failRes.structuredContent as { notice?: string }).notice).toBeUndefined();
 

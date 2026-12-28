@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { selectorPolicy } from '@/config/tool-input.js';
 import {
   cmdCodesWithoutRecordsSchema,
   commodityCoverage,
@@ -20,32 +21,47 @@ import {
   GOODS_CODE_SHAPE_MESSAGE,
   goodsCodesMatchClassification,
   goodsFlowSchema,
+  isNewGoodsFlow,
   m49Schema,
   periodSchema,
   periodsMatchFrequency,
   reporterCodeSchema,
   resolveFrequency,
   tradeClassificationSchema,
+  tradePartnerSchema,
 } from '@/mcp-server/tools/comtrade-input.js';
+import { observeExpandedSelectors } from '@/mcp-server/tools/expanded-selectors.js';
 import {
   allReportersSubsetEditionNotice,
   diagnoseHsEditionMismatches,
   type MissingHsSlice,
 } from '@/mcp-server/tools/hs-edition-notice.js';
 import {
+  missingPartners,
+  partnerCoverageSchema,
+  partnerCoverageTrailer,
+} from '@/mcp-server/tools/partner-notice.js';
+import {
   counterpartNotices,
   mixedPartnerBreakdownNotice,
+  periodCounterparts,
   renderReportersWithoutRecords,
   reporterWithoutRecordsItemSchema,
 } from '@/mcp-server/tools/reporter-notice.js';
+import { checkSitcCoverage } from '@/mcp-server/tools/sitc-coverage.js';
 import {
   observeExpandedTradeBatch,
+  selectAreas,
+  selectPeriods,
   tradeBatchArray,
 } from '@/mcp-server/tools/trade-batch-input.js';
 import {
   applyTradeLimit,
+  flowCoverage,
+  flowsWithoutRecordsSchema,
   formatTradePage,
   limitClampSchema,
+  renderFlowsWithoutRecords,
   renderLimitClamp,
   tradePage,
   tradePageInput,
@@ -90,7 +106,9 @@ const TradeFlowRecordSchema = z.object({
   reporterDesc: z.string().describe('Reporter country/area name.'),
   partnerCode: z.number().describe('M49 partner code.'),
   partnerDesc: z.string().describe('Partner country/area name.'),
-  flowCode: z.string().describe('Trade flow: M=import, X=export, RX=re-export, RM=re-import.'),
+  flowCode: z
+    .string()
+    .describe('UN Comtrade flow code for this row, including any reported subflow.'),
   cmdCode: z.string().describe('HS, SITC or BEC commodity code or "TOTAL".'),
   cmdDesc: z.string().describe('Commodity description.'),
   period: z.string().describe('Period (YYYY for annual, YYYYMM for monthly).'),
@@ -110,6 +128,12 @@ const TradeFlowRecordSchema = z.object({
     .optional()
     .describe('Quantity in commodity-specific units. Absent when not reported.'),
   netWgt: z.number().optional().describe('Net weight in kg. Absent when not reported.'),
+  unitValueUsdPerKg: z
+    .number()
+    .optional()
+    .describe(
+      'Trade unit value in USD/kg, primaryValue divided by positive netWgt. This average differs from a transaction price. It follows primaryValue’s CIF or FOB basis and isNetWgtEstimated applies to the denominator.',
+    ),
   grossWgt: z.number().optional().describe('Gross weight in kg. Absent when not reported.'),
   isReported: z
     .boolean()
@@ -203,18 +227,18 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
         .describe(
           'M49 reporter code or nonempty array. Deduplicates and serves the first 20 reporters, disclosing the remainder; served codes of an array that return no records are listed in reportersWithoutRecords. Some codes are partners only (0 World, 250 Metropolitan France, 158 Taiwan, Province of China): France reports as 251, and UN Comtrade publishes the trade of 158 under 490 (Other Asia, nes). Omit only with an explicit partner_code to query all reporters.',
         ),
-      flow_code: goodsFlowSchema.describe(
-        'Trade flow direction: M=imports, X=exports, RX=re-exports, RM=re-imports.',
-      ),
+      flow_code: goodsFlowSchema,
       period: tradeBatchArray(
         z.array(periodSchema).min(1),
         'period',
         'One or more periods to query, all annual "YYYY" (e.g. ["2022", "2023"]) or all monthly "YYYYMM" (e.g. ["202201", "202202"]); mixed lengths are rejected. Serves the first 8 distinct periods keyless (12 with authenticated access); the rest, and any period whose request is rate limited, fails on a UN Comtrade server error or network failure, or runs out of time, are listed in unservedPeriods.',
       ),
-      partner_code: m49Schema
+      partner_code: tradePartnerSchema
         .optional()
         .describe(
-          'M49 code of the trade partner. Use 0 to aggregate across all partners (World total). Omitting it can return World alongside the partner breakdown.',
+          selectorPolicy === true
+            ? 'M49 partner code or list. Serves the first 20 distinct codes and lists the rest in unservedPartners. Use 0 for World. World can overlap the partner breakdown when omitted or selected alongside other codes.'
+            : 'M49 code of the trade partner. Use 0 to aggregate across all partners (World total). Omitting it can return World alongside the partner breakdown.',
         ),
       cmd_code: tradeBatchArray(
         z.array(codeSchema),
@@ -266,6 +290,8 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
   }),
 
   enrichment: {
+    ...partnerCoverageSchema,
+    flowsWithoutRecords: flowsWithoutRecordsSchema,
     limitClamp: limitClampSchema,
     unservedReporters: z
       .array(z.number())
@@ -304,6 +330,8 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
   },
 
   enrichmentTrailer: {
+    ...partnerCoverageTrailer,
+    flowsWithoutRecords: { render: renderFlowsWithoutRecords },
     limitClamp: { render: renderLimitClamp },
     unservedReporters: {
       render: (reporters) =>
@@ -326,23 +354,26 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
   async handler(input, ctx) {
     const limit = applyTradeLimit(input.limit, ctx, 'comtrade_get_trade_flows');
     observeExpandedTradeBatch(input, ctx, 'comtrade_get_trade_flows');
+    const expandedFlow = Array.isArray(input.flow_code) || isNewGoodsFlow(input.flow_code);
+    if (Array.isArray(input.partner_code) || expandedFlow)
+      observeExpandedSelectors(ctx, 'comtrade_get_trade_flows');
+    const { served: partners, unserved } = selectAreas(input.partner_code);
+    if (unserved.length) ctx.enrich({ unservedPartners: unserved });
+    const flows = Array.isArray(input.flow_code)
+      ? [...new Set(input.flow_code)]
+      : [input.flow_code];
     ctx.log.info('comtrade_get_trade_flows', {
       reporter: input.reporter_code,
-      flow: input.flow_code,
+      flow: flows.join(','),
       periods: input.period.length,
     });
 
     const svc = getComtradeDataService();
-    const reporters = Array.isArray(input.reporter_code)
-      ? [...new Set(input.reporter_code)]
-      : input.reporter_code;
-    if (Array.isArray(reporters) && reporters.length > 20)
-      ctx.enrich({ unservedReporters: reporters.slice(20) });
-    const servedReporters = Array.isArray(reporters) ? reporters.slice(0, 20) : reporters;
-    // Repeats are dropped before each cap, so they take no slot and a served value is never listed unserved.
-    const periodCap = svc.periodsPerCall(1);
-    const requestedPeriods = [...new Set(input.period)];
-    const periods = requestedPeriods.slice(0, periodCap);
+    const { served: servedReporters, unserved: unservedReporters } = selectAreas(
+      input.reporter_code,
+    );
+    if (unservedReporters.length) ctx.enrich({ unservedReporters });
+    const periods = selectPeriods(input.period, svc.periodsPerCall(1));
     const normalizedCodes = input.cmd_code && [...new Set(input.cmd_code.filter(Boolean))];
     const codes = normalizedCodes?.slice(0, 20);
     if (normalizedCodes && normalizedCodes.length > 20)
@@ -352,9 +383,9 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
     const result = await svc.fetchTradeData(
       {
         ...(servedReporters !== undefined && { reporterCode: servedReporters }),
-        flowCode: input.flow_code,
-        period: periods.join(','),
-        ...(input.partner_code !== undefined && { partnerCode: input.partner_code }),
+        flowCode: flows.join(','),
+        period: periods.served.join(','),
+        ...(partners !== undefined && { partnerCode: partners }),
         cmdCode: codes?.length ? codes.join(',') : 'TOTAL',
         typeCode: 'C',
         classificationCode: input.classification,
@@ -365,12 +396,7 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
     );
     ctx.signal.throwIfAborted();
     if (result.referenceNotice) ctx.enrich({ referenceNotice: result.referenceNotice });
-    const failed = new Set(result.failedPeriods?.map((failure) => failure.period));
-    const completedPeriods = periods.filter((period) => !failed.has(period));
-    const unservedPeriods = [
-      ...periods.filter((period) => failed.has(period)),
-      ...requestedPeriods.slice(periodCap),
-    ];
+    const { failed, completedPeriods, unservedPeriods } = periods.coverage(result.failedPeriods);
     if (unservedPeriods.length > 0) ctx.enrich({ unservedPeriods });
     const reference = getComtradeReferenceService();
     // Records come only from completed periods. A capped response can hide a reporter's rows.
@@ -390,7 +416,19 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
     }
 
     const notices = result.failedPeriods ? [describePeriodFailures(result.failedPeriods)] : [];
-    const mixedBreakdown = mixedPartnerBreakdownNotice(input.partner_code, result.records);
+    if (!result.truncated && !failed.size) {
+      if (Array.isArray(partners)) {
+        const gaps = missingPartners(partners, result.records, completedPeriods, 'C');
+        if (gaps.length) ctx.enrich({ partnersWithoutRecords: gaps });
+      }
+      if (expandedFlow) {
+        const gaps = flowCoverage(flows, result.records, notices);
+        if (gaps.length) ctx.enrich({ flowsWithoutRecords: gaps });
+      }
+    }
+    if (flows.length > 1 && flows.some((code) => code !== 'M' && code !== 'X'))
+      notices.push('Totals and subflows can overlap. Do not sum values across these flows.');
+    const mixedBreakdown = mixedPartnerBreakdownNotice(partners, result.records);
     if (mixedBreakdown) notices.push(mixedBreakdown);
 
     let editionDiagnosis: Awaited<ReturnType<typeof diagnoseHsEditionMismatches>> | undefined;
@@ -398,7 +436,16 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
       const { missing, editionNotice } = commodityCoverage(codes, [result.records], failed);
       if (missing.length > 0) ctx.enrich({ cmdCodesWithoutRecords: missing });
 
-      if (servedReporters !== undefined && codes?.length && input.classification === 'HS') {
+      if (servedReporters === undefined && input.classification === 'HS') {
+        const { notice } = await checkSitcCoverage({
+          deadlineAt,
+          signal: ctx.signal,
+          freqCode,
+          periods: completedPeriods,
+          returned: result.records,
+        });
+        if (notice) notices.push(notice);
+      } else if (servedReporters !== undefined && input.classification === 'HS') {
         const reporterList = Array.isArray(servedReporters) ? servedReporters : [servedReporters];
         const byReporterPeriod = Map.groupBy(
           result.records.filter((row) => !failed.has(row.period)),
@@ -408,7 +455,7 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
         for (const reporterCode of reporterList) {
           for (const period of completedPeriods) {
             const sliceMissing = missingSelectors(
-              codes,
+              codes?.length ? codes : ['TOTAL'],
               byReporterPeriod.get(`${reporterCode}\0${period}`) ?? [],
             );
             if (sliceMissing.length > 0) {
@@ -442,7 +489,10 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
         records: result.records,
         excludedCodes: new Set(missing),
         excludedReporters: missingReporters,
-      });
+      }).map((gap) => ({
+        ...gap,
+        ...periodCounterparts(reference, gap.period, gap.reporterCode, partners, 'C'),
+      }));
       if (periodGaps.length > 0) ctx.enrich({ periodGaps });
 
       if (result.records.length > 0 && editionDiagnosis?.sentences.length) {
@@ -460,11 +510,11 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
       if (subsetNotice) notices.push(subsetNotice);
     }
 
-    if (result.records.length === 0) {
+    if (result.records.length === 0 && !result.truncated) {
       const counterparts = counterpartNotices(
         reference,
         typeof servedReporters === 'number' ? servedReporters : undefined,
-        input.partner_code,
+        typeof partners === 'number' ? partners : undefined,
         'C',
         completedPeriods,
       );
@@ -481,7 +531,7 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
         );
       }
       notices.push(
-        `No trade flow records found for ${subject}, flow=${input.flow_code}, periods=[${served}]. ${nextParts.join(' ')}`,
+        `No trade flow records found for ${subject}, flow=${flows.join(',')}, periods=[${served}]. ${nextParts.join(' ')}`,
       );
     }
     const page = tradePage(result.records, input.offset, limit, notices);
@@ -489,6 +539,11 @@ export const getTradeFlowsTool = tool('comtrade_get_trade_flows', {
 
     return {
       ...page,
+      records: page.records.map((row) =>
+        row.primaryValue !== undefined && row.netWgt !== undefined && row.netWgt > 0
+          ? { ...row, unitValueUsdPerKg: row.primaryValue / row.netWgt }
+          : row,
+      ),
       totalCount: result.totalCount,
       truncated: result.truncated,
       ...(result.truncationHint && { truncationHint: result.truncationHint }),

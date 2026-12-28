@@ -5,6 +5,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { tradeClassificationSchema } from '@/mcp-server/tools/comtrade-input.js';
+import { periodAreaFields } from '@/mcp-server/tools/reporter-notice.js';
 import type { TradeFlowRecord } from '@/services/comtrade-data/types.js';
 
 export const cmdCodesWithoutRecordsSchema = z
@@ -16,6 +17,7 @@ export const cmdCodesWithoutRecordsSchema = z
 
 const periodGapItemSchema = z
   .object({
+    ...periodAreaFields,
     period: z.string().describe('Completed period with missing records (YYYY or YYYYMM).'),
     reporterCode: z
       .number()
@@ -169,33 +171,6 @@ export function findPeriodGaps({
   return gaps;
 }
 
-/**
- * Per-period missing commodity selectors across combined record groups (e.g. exports + imports in
- * trade balance). Skips periods with no rows in any group (already covered by neither-flow notes)
- * and omits selectors already listed in `excludedCodes`.
- */
-export function missingSelectorsByPeriod(
-  codes: readonly string[] | undefined,
-  recordGroups: readonly (readonly TradeFlowRecord[])[],
-  completedPeriods: readonly string[],
-  excludedCodes?: ReadonlySet<string>,
-): Map<string, string[]> {
-  const result = new Map<string, string[]>();
-  if (!codes?.length || completedPeriods.length === 0) return result;
-  const activeCodes = codes.filter((code) => !excludedCodes?.has(code));
-  if (activeCodes.length === 0) return result;
-
-  const byPeriod = Map.groupBy(recordGroups.flat(), (row) => row.period);
-
-  for (const period of completedPeriods) {
-    const periodRows = byPeriod.get(period);
-    if (!periodRows?.length) continue;
-    const missing = missingSelectors(activeCodes, periodRows);
-    if (missing.length > 0) result.set(period, missing);
-  }
-  return result;
-}
-
 /** Render the same missing selectors as the structured coverage field. */
 export function renderCmdCodesWithoutRecords(codes: string[] | undefined): string {
   return codes ? `**Commodity codes without records:** ${codes.join(', ')}.` : '';
@@ -204,11 +179,12 @@ export function renderCmdCodesWithoutRecords(codes: string[] | undefined): strin
 /** Render the same period gaps carried in structuredContent. */
 export function renderPeriodGaps(gaps: readonly PeriodGap[] | undefined): string {
   if (!gaps?.length) return '';
-  return `**Period gaps:** ${gaps
+  const summary = `**Period gaps:** ${gaps
     .map((gap) =>
       gap.reporterCode === undefined
         ? `${gap.period} (${gap.cmdCodes.join(', ')})`
         : `${gap.period} reporter ${gap.reporterCode} (${gap.cmdCodes.join(', ')})`,
     )
     .join('; ')}.`;
+  return [summary, ...gaps.map((gap) => gap.counterpartNotice)].filter(Boolean).join(' ');
 }

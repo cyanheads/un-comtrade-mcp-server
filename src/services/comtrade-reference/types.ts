@@ -148,10 +148,17 @@ export interface ServiceCategory extends EbopsCategory {
   schemes: EbScheme[];
 }
 
+/** Distinct folded terms and their standalone hit counts, only for recoverable phrase misses. */
+export interface SearchHints {
+  termCounts?: [string, number][];
+}
+
 /** EB categories tagged by scheme, or untagged with the scheme catalogs that failed to load. */
-export type ServiceCategoryListing =
-  | { status: 'tagged'; categories: ServiceCategory[] }
-  | { status: 'untagged'; categories: EbopsCategory[]; unavailableCatalogs: string[] };
+export type ServiceCategoryListing = SearchHints &
+  (
+    | { status: 'tagged'; categories: ServiceCategory[] }
+    | { status: 'untagged'; categories: EbopsCategory[]; unavailableCatalogs: string[] }
+  );
 
 /** Explicit UN Comtrade HS editions, in membership tag order. */
 export const HS_EDITIONS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'] as const;

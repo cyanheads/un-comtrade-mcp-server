@@ -18,6 +18,7 @@ import {
 } from '@/mcp-server/tools/comtrade-input.js';
 import { findReportersInOtherEditions } from '@/mcp-server/tools/hs-edition-notice.js';
 import { partnerCounterpartNotice } from '@/mcp-server/tools/reporter-notice.js';
+import { checkSitcCoverage, SITC_COVERAGE_UNAVAILABLE } from '@/mcp-server/tools/sitc-coverage.js';
 import { sumUsd, tradeNumberFormat } from '@/mcp-server/tools/trade-values.js';
 import {
   getComtradeDataService,
@@ -197,6 +198,9 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
               .describe(
                 'Eligible M49 reporting area codes published in this HS edition for the period, sorted ascending.',
               ),
+            reporterDescs: z
+              .array(z.string().nullable())
+              .describe('Names in reporterCodes order, with null for each unknown name.'),
           })
           .describe(
             'Eligible reporting areas published in an HS edition that does not list cmdCode.',
@@ -304,6 +308,7 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
     const ambiguousIdentity = sorted.some((row) => row.referenceCaveat !== undefined);
     const truncated = result.truncated || Boolean(result.failedPeriods?.length);
 
+    // Establish HS exclusions before optional SITC work can consume the remaining deadline.
     const otherEditionsCheck = await findReportersInOtherEditions({
       classification: input.classification,
       cmdCode,
@@ -351,6 +356,25 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
       coverage.push(
         'HS edition coverage check did not complete; reporting areas on other HS editions may be omitted.',
       );
+    }
+    if (!truncated && input.classification === 'HS') {
+      if (
+        otherEditionsCheck.status === 'incomplete' &&
+        otherEditionsCheck.failed === 'availability'
+      ) {
+        coverage.push(SITC_COVERAGE_UNAVAILABLE);
+      } else {
+        const sitc = await checkSitcCoverage({
+          deadlineAt,
+          signal: ctx.signal,
+          freqCode,
+          periods: [input.period],
+          target: 'reporter',
+          eligible: (code) => !byReporter.has(code),
+          ...(otherEditionsCheck.status === 'checked' && { hsRows: otherEditionsCheck.hsRows }),
+        });
+        if (sitc.notice) coverage.push(sitc.notice);
+      }
     }
     if (truncated) coverage.push(result.truncationHint ?? 'The upstream retrieval was incomplete.');
     if (unresolvedValues)
@@ -414,9 +438,11 @@ export const getTopReportersTool = tool('comtrade_get_top_reporters', {
     if (result.reportersInOtherEditions?.length) {
       lines.push('\n**Reporting areas on other HS editions:**');
       for (const group of result.reportersInOtherEditions) {
-        lines.push(
-          `- ${group.classificationCode} (${group.reporterCodes.length}): ${group.reporterCodes.join(', ')}`,
-        );
+        const areas = group.reporterCodes.map((code, index) => {
+          const name = group.reporterDescs[index];
+          return name ? `${code} ${escapeMarkdownInline(name)}` : String(code);
+        });
+        lines.push(`- ${group.classificationCode} (${areas.length}): ${areas.join(', ')}`);
       }
     }
     return [{ type: 'text', text: lines.join('\n') }];

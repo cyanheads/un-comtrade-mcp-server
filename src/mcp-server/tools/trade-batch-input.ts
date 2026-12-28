@@ -3,10 +3,36 @@
 import type { Context, z } from '@cyanheads/mcp-ts-core';
 import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils';
 import { clampTradeLimits } from '@/config/server-config.js';
+import type { TradePeriodFailure } from '@/services/comtrade-data/types.js';
 
 const LEGACY_MAX_ITEMS = { period: 120, cmd_code: 200, reporter_code: 200 } as const;
-const MAX_ITEMS = 1_000;
+/** Raw list ceiling, before deduplication. */
+export const MAX_ITEMS = 1_000;
 type BatchField = keyof typeof LEGACY_MAX_ITEMS;
+
+/** Reporters and partners share a work cap. A singleton list still requests list coverage. */
+export function selectAreas<T extends number | number[] | undefined>(value: T) {
+  if (!Array.isArray(value)) return { served: value, unserved: [] };
+  const codes = [...new Set(value)];
+  return { served: codes.slice(0, 20), unserved: codes.slice(20) };
+}
+
+/** Deduplicate before the cap and report failed and deferred periods in request order. */
+export function selectPeriods(periods: string[], cap: number) {
+  const requested = [...new Set(periods)];
+  const served = requested.slice(0, cap);
+  return {
+    served,
+    coverage(failures: readonly TradePeriodFailure[] | undefined) {
+      const failed = new Set(failures?.map((failure) => failure.period));
+      return {
+        failed,
+        completedPeriods: served.filter((period) => !failed.has(period)),
+        unservedPeriods: requested.filter((period, index) => index >= cap || failed.has(period)),
+      };
+    },
+  };
+}
 
 /** Advertise and enforce the configured ceiling on raw array length, before deduplication. */
 export function tradeBatchArray<Schema extends z.ZodArray>(

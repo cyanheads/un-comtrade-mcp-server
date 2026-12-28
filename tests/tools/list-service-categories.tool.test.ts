@@ -8,11 +8,11 @@ import {
   createMockContext,
   getEnrichment,
   type MockContextLogger,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listServiceCategoriesTool } from '@/mcp-server/tools/definitions/list-service-categories.tool.js';
 import { initComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const mockConfig = {} as Parameters<typeof initComtradeReferenceService>[0];
 const mockStorage = {} as Parameters<typeof initComtradeReferenceService>[1];
@@ -141,6 +141,53 @@ describe('listServiceCategoriesTool', () => {
       offset: 3,
     });
     expect(contentText(pastEnd)).toContain('Offset 3 is past the end');
+  });
+
+  it('resolves scheme parents before deciding whether a phrase matched', async () => {
+    seedReferenceService([...EB_ROWS, { id: 'A', text: 'Financial-services', parent: 'S' }]);
+    const literal = await runToolContract(listServiceCategoriesTool, {
+      query: 'financial-services',
+      offset: 1,
+    });
+    expect(listing(literal)).toMatchObject({ categories: [], totalMatches: 1 });
+    expect(contentText(literal)).toContain('Offset 1 is past the end');
+    for (const [parent_code, ids] of [
+      ['200', ['7', '260']],
+      ['total', ['7']],
+    ] as const) {
+      const result = await runToolContract(listServiceCategoriesTool, {
+        query: 'financial-services',
+        parent_code,
+      });
+      expect(listing(result).categories.map((row) => row.id)).toEqual(ids);
+      expect(contentText(result)).toContain('**7**');
+    }
+  });
+
+  it('counts terms within the resolved parent, retaining scheme warnings when unavailable', async () => {
+    for (const missing of [[], ['EB10S.json']]) {
+      seedReferenceService();
+      const calls = stubSchemeCatalogs(missing);
+      const result = await runToolContract(listServiceCategoriesTool, {
+        query: 'financial travel xyz',
+        parent_code: '200',
+      });
+      const hint = missing.length
+        ? 'Matches by term: financial (1), travel (0), xyz (0).'
+        : 'Matches by term: financial (2), travel (1), xyz (0).';
+      expect(result.structuredContent).toMatchObject({
+        categories: [],
+        notice: expect.stringContaining(hint),
+      });
+      expect(contentText(result)).toContain(hint);
+      expect(calls).toHaveBeenCalledTimes(3);
+      if (missing.length) {
+        expect(result.structuredContent).toMatchObject({
+          notice: expect.stringContaining(UNTAGGED_EB10S),
+        });
+        expect(contentText(result)).toContain(UNTAGGED_EB10S);
+      }
+    }
   });
 
   it('filters by keyword query', async () => {

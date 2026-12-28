@@ -22,6 +22,12 @@
     "hs-codes"
   ],
   "userConfig": {
+    "COMTRADE_EXPANDED_SELECTORS": {
+      "type": "boolean",
+      "title": "Expand trade filters",
+      "description": "Enable partner, service code, flow and availability period lists, plus domestic, foreign and processing flows. Disable to restore scalar validation and the original goods flow codes.",
+      "default": true
+    },
     "COMTRADE_CLAMP_LIMITS": {
       "type": "boolean",
       "title": "Clamp trade page limits",
@@ -42,6 +48,7 @@
       "args": ["-y", "@cyanheads/un-comtrade-mcp-server"],
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
+        "COMTRADE_EXPANDED_SELECTORS": "${user_config.COMTRADE_EXPANDED_SELECTORS}",
         "COMTRADE_SUBSCRIPTION_KEY": "${user_config.COMTRADE_SUBSCRIPTION_KEY}",
         "COMTRADE_CLAMP_LIMITS": "${user_config.COMTRADE_CLAMP_LIMITS}"
       }

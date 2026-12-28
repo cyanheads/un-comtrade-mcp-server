@@ -4,7 +4,7 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { logger } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { countriesResource } from '@/mcp-server/resources/definitions/countries.resource.js';
@@ -13,6 +13,7 @@ import { listServiceCategoriesTool } from '@/mcp-server/tools/definitions/list-s
 import { lookupCountriesTool } from '@/mcp-server/tools/definitions/lookup-countries.tool.js';
 import { searchCommoditiesTool } from '@/mcp-server/tools/definitions/search-commodities.tool.js';
 import { initComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const config = {} as Parameters<typeof initComtradeReferenceService>[0];
 const storage = {} as Parameters<typeof initComtradeReferenceService>[1];
@@ -1208,7 +1209,7 @@ describe('catalog search ranking', () => {
       expect(new Set(hs), query).toEqual(new Set(substringMatches(hsRows, query, false)));
     }
     for (const query of ['coffee', '001X', '0711', 'memorandum', '07']) {
-      const s4 = ids(await ref.searchCommodityCodes(query, 'S4'));
+      const s4 = ids((await ref.searchCommodityCodes(query, 'S4')).matches);
       expect(new Set(s4), query).toEqual(new Set(substringMatches(s4Rows, query, true)));
       expect(s4, query).toHaveLength(substringMatches(s4Rows, query, true).length);
     }
@@ -1222,6 +1223,37 @@ describe('catalog search ranking', () => {
   it('matches reordered terms in EB descriptions without crossing categories', () => {
     expect(ids(ref.searchEbopsCategories('physical services'))).toEqual(['SA']);
     expect(ids(ref.searchEbopsCategories('passenger transport'))).toEqual([]);
+  });
+
+  it('keeps literal compounds first, then retries folded dashes within the requested level', async () => {
+    expect(ids(ref.searchHsCodes('crude oil'))).toEqual(['151410', '270900']);
+    expect(ids(ref.searchEbopsCategories('physical services'))).toEqual(['SA']);
+    expect(ids(ref.searchHsCodes('crude‑oil'))).toEqual(['151410', '270900']);
+    expect(ids(ref.searchEbopsCategories('physical—services'))).toEqual(['SA']);
+    expect(ids(ref.searchHsCodes('earth-metals'))).toEqual(['280530']);
+    expect(ids((await ref.searchCommodityCodes('earth-metals', 'HS', 2)).matches)).toEqual(['28']);
+    expect((await ref.searchCommodityCodes('coffee-beans 071.1 xyz', 'S4', 5)).termCounts).toEqual([
+      ['coffee-beans', 0],
+      ['071.1', 3],
+      ['xyz', 0],
+    ]);
+  });
+
+  it('counts overlapping text, code prefixes and repeated fragments once per entry on long misses', async () => {
+    const words = Array.from({ length: 1_024 }, (_, i) => `missing${i}`);
+    const result = await ref.searchCommodityCodes(
+      `coffee coff 071.1 coffee-roasted coffee-coffee ${words.join(' ')}`,
+      'S4',
+      5,
+    );
+    expect(result.termCounts).toEqual([
+      ['coffee', 2],
+      ['coff', 2],
+      ['071.1', 3],
+      ['coffee-roasted', 2],
+      ['coffee-coffee', 2],
+      ...words.map((word) => [word, 0]),
+    ]);
   });
 
   it.each([
@@ -1247,7 +1279,9 @@ describe('catalog search ranking', () => {
         ],
       },
     });
-    expect(ids(await service.searchCommodityCodes('roasted coffee', 'S4', 5))).toEqual(['07111']);
+    expect(ids((await service.searchCommodityCodes('roasted coffee', 'S4', 5)).matches)).toEqual([
+      '07111',
+    ]);
   });
 
   it.each(['0901.11', '0901 11', '0901-11', '09-01-11'])(
@@ -1278,14 +1312,14 @@ describe('catalog search ranking', () => {
   });
 
   it('strips separators in SITC codes and keeps a letter-bearing SITC code as typed', async () => {
-    expect(ids(await ref.searchCommodityCodes('071.1', 'S4'))).toEqual([
+    expect(ids((await ref.searchCommodityCodes('071.1', 'S4')).matches)).toEqual([
       '0711',
       '07111',
       '07112',
       '0711X',
     ]);
-    expect(ids(await ref.searchCommodityCodes('001X', 'S4'))).toEqual(['001X', '001XX']);
-    expect(ids(await ref.searchCommodityCodes('0 7 1 1', 'S4', 5))).toEqual([
+    expect(ids((await ref.searchCommodityCodes('001X', 'S4')).matches)).toEqual(['001X', '001XX']);
+    expect(ids((await ref.searchCommodityCodes('0 7 1 1', 'S4', 5)).matches)).toEqual([
       '07111',
       '07112',
       '0711X',
@@ -1293,7 +1327,7 @@ describe('catalog search ranking', () => {
   });
 
   it('puts whole-word "tea" headings first and keeps the 16 level-4 matches', async () => {
-    const tea = ids(await ref.searchCommodityCodes('tea', 'HS', 4));
+    const tea = ids((await ref.searchCommodityCodes('tea', 'HS', 4)).matches);
     expect(tea).toEqual([
       '0902',
       '2101',
@@ -1446,11 +1480,11 @@ describe('catalog search ranking', () => {
     expect(ids(fresh.searchHsCodes('́'))).toEqual([]);
 
     // S4 non-ASCII catalog entries (ç, “”, NBSP, ’, é)
-    expect(ids(await fresh.searchCommodityCodes('facade', 'S4'))).toEqual(['6611']);
-    expect(ids(await fresh.searchCommodityCodes('"glazed" finish and\'trim', 'S4'))).toEqual([
-      '6611',
-    ]);
-    expect(ids(await fresh.searchCommodityCodes('mate', 'S4'))).toEqual(['0741']);
+    expect(ids((await fresh.searchCommodityCodes('facade', 'S4')).matches)).toEqual(['6611']);
+    expect(
+      ids((await fresh.searchCommodityCodes('"glazed" finish and\'trim', 'S4')).matches),
+    ).toEqual(['6611']);
+    expect(ids((await fresh.searchCommodityCodes('mate', 'S4')).matches)).toEqual(['0741']);
 
     // EBOPS folding and non-goods behavior
     expect(ids(fresh.searchEbopsCategories('travel, business'))).toEqual(['4.1']);
@@ -1475,14 +1509,14 @@ describe('catalog search ranking', () => {
     expect(ids(fresh.searchEbopsCategories('3.1,'))[0]).toBe('3.1');
     expect(ids(fresh.searchHsCodes('090111,'))).toEqual(['090111']);
     expect(ids(fresh.searchHsCodes('(0901)'))[0]).toBe('0901');
-    expect(ids(await fresh.searchCommodityCodes('071.1,', 'S4'))[0]).toBe('0711');
+    expect(ids((await fresh.searchCommodityCodes('071.1,', 'S4')).matches)[0]).toBe('0711');
 
     // Finding 4: leading HS prefix stripped only for HS/H0-H6, never S1-S4/SS/B4/B5
-    expect(ids(await fresh.searchCommodityCodes('HS 071', 'S4'))).toEqual([]);
-    expect(ids(await fresh.searchCommodityCodes('HS071', 'S4'))).toEqual([]);
-    expect(ids(await fresh.searchCommodityCodes('HS-071', 'S4'))).toEqual([]);
-    expect(ids(await fresh.searchCommodityCodes('HS: 071', 'S4'))).toEqual([]);
-    expect(ids(await fresh.searchCommodityCodes('HS 071.1', 'S4'))).toEqual([]);
+    expect(ids((await fresh.searchCommodityCodes('HS 071', 'S4')).matches)).toEqual([]);
+    expect(ids((await fresh.searchCommodityCodes('HS071', 'S4')).matches)).toEqual([]);
+    expect(ids((await fresh.searchCommodityCodes('HS-071', 'S4')).matches)).toEqual([]);
+    expect(ids((await fresh.searchCommodityCodes('HS: 071', 'S4')).matches)).toEqual([]);
+    expect(ids((await fresh.searchCommodityCodes('HS 071.1', 'S4')).matches)).toEqual([]);
   });
 
   it('tables the tiers: exact, prefix, whole word past a first embedded hit, then substring', () => {
@@ -1838,6 +1872,11 @@ describe('reference catalog row validation', () => {
     expect(ref.searchCountries('European', 'partner')).toEqual([]);
     expect(ref.searchCountries('France', 'partner').map((entry) => entry.id)).toEqual([251, 250]);
     expect(ref.searchCountries('France', 'reporter').map((entry) => entry.id)).toEqual([251]);
+    expect(ref.searchCountries('250', 'reporter').map((entry) => entry.id)).toEqual([251]);
+    expect(ref.isPartnerCode(97)).toBe(false);
+    expect(ref.isPartnerCode(251)).toBe(true);
+    expect(ref.isPartnerCode(250)).toBe(true);
+    expect(ref.isPartnerCode(999)).toBe(false);
   });
 
   it('retries an HTML error page instead of parsing it as a catalog', async () => {
@@ -1993,7 +2032,97 @@ describe('country lookup by common, official, and accent-free names', () => {
   const ids = (query: string, role?: 'reporter' | 'partner') =>
     ref.searchCountries(query, role).map((entry) => entry.id);
 
+  it('keeps numeric hits ahead of ISO siblings even for expired and partner-only codes', () => {
+    expect(ids(' 841 ')).toEqual([841, 842, 840]);
+    expect(ids('840')).toEqual([840, 842, 841]);
+    expect(ids('056')).toEqual([56, 58]);
+    expect(ids('975', 'partner')).toEqual([]);
+    expect(ids('0')).toEqual([]);
+  });
+
+  it('matches complete official names and keeps distinct political qualifiers', async () => {
+    stubFetch({
+      'Reporters.json': {
+        results: [
+          ...reporters,
+          { id: 178, text: 'Congo' },
+          { id: 364, text: 'Iran' },
+          { id: 834, text: 'United Rep. of Tanzania' },
+          { id: 275, text: 'State of Palestine' },
+          { id: 703, text: 'Slovakia' },
+          { id: 417, text: 'Kyrgyzstan' },
+          { id: 818, text: 'Egypt' },
+          { id: 862, text: 'Venezuela' },
+          { id: 887, text: 'Yemen' },
+          { id: 807, text: 'North Macedonia' },
+          { id: 760, text: 'Syria' },
+          { id: 583, text: 'FS Micronesia' },
+          { id: 654, text: 'Saint Helena' },
+          { id: 520, text: 'Naoero' },
+          { id: 579, text: 'Norway', reporterNote: 'Norway, Svalbard and Jan Mayen' },
+        ],
+      },
+      'partnerAreas.json': {
+        results: [
+          ...partners,
+          partnerRow(744, 'Svalbard and Jan Mayen Islands', 'SJ', 'SJM', '1900-01-01'),
+        ],
+      },
+    });
+    ref = initComtradeReferenceService(config, storage);
+    await ref.initialize();
+    for (const [query, code] of [
+      ['Korea, Republic of', 410],
+      ['Korea, Rep.', 410],
+      ['Korea, South', 410],
+      ['Korea, Dem. People’s Rep.', 408],
+      ['Korea, North', 408],
+      ['Iran (Islamic Republic of)', 364],
+      ['Iran, Islamic Rep.', 364],
+      ['Tanzania, United Republic of', 834],
+      ['Congo, Democratic Republic of the', 180],
+      ['Congo, Dem. Rep.', 180],
+      ['Congo, Republic of', 178],
+      ['Republic of Congo', 178],
+      ["Lao People's Democratic Republic", 418],
+      ['Lao PDR', 418],
+      ['Palestine, State of', 275],
+      ['Slovak Republic', 703],
+      ['Kyrgyz Republic', 417],
+      ['Egypt, Arab Rep.', 818],
+      ['Venezuela, RB', 862],
+      ['Yemen, Rep.', 887],
+      ['Republic of North Macedonia', 807],
+      ['Netherlands (Kingdom of the)', 528],
+      ['Syrian Arab Republic', 760],
+      ['Micronesia, Fed. Sts.', 583],
+      ['Saint Helena, Ascension and Tristan da Cunha', 654],
+      ['Nauru', 520],
+    ] as const)
+      expect(ids(query), query).toEqual([code]);
+    expect(ids('Svalbard and Jan Mayen')).toEqual([744, 579]);
+    expect(ids('Puerto Rico (US)')).toEqual([630, 842, 841, 840]);
+    expect(ids('Svalbard & Jan Mayen', 'reporter')).toEqual([579]);
+    expect(ids('Puerto Rico (U.S.)', 'reporter')).toEqual([842, 841]);
+    for (const query of [
+      'Northern Ireland',
+      'Inner Mongolia',
+      'New Mexico',
+      'Korea, Democratic Republic of',
+      'South Republic Korea',
+      'Congo, Democratic',
+      'Republic Iran',
+      'Korea, Rep. Rep.',
+      'Korea, People’s Republic of',
+      'Democratic Republic of Korea',
+    ])
+      expect(ids(query), query).toEqual([]);
+    // The contiguous substring still matches the official note, as before.
+    expect(ids('People’s Republic of Korea')).toEqual([408]);
+  });
+
   it('keeps literal country ISO queries ahead of original substrings', () => {
+    expect(ids('1974')).toEqual([704, 866, 868]);
     for (const query of ['ST', 'st']) {
       expect(ids(query)[0]).toBe(678);
       expect(ids(query)).toContain(233);
@@ -2432,7 +2561,15 @@ describe('published-under counterparts and catalog notes', () => {
     expect(await lookup({ query: 'Taiwan' })).toMatchObject({ codes: [158], notice: undefined });
   });
 
-  it.each(['Taiwan', 'TW', 'TWN', ' taiwan '])(
+  it('matches one complete China name or note at a time', () => {
+    expect(ids("People's Republic of China")).toEqual([156]);
+    expect(ids('Hong Kong SAR, China')).toEqual([344]);
+    expect(ids('Macao Special Administrative Region, China')).toEqual([446]);
+    expect(ids('Hong Kong Region, China')).toEqual([]);
+    expect(ids('China, Republic of')).toEqual([490, 158]);
+  });
+
+  it.each(['Taiwan', 'TW', 'TWN', ' taiwan ', '158', 'Republic of China'])(
     'lists 490 before 158 for %j with a notice naming both',
     async (query) => {
       const any = await lookup({ query });

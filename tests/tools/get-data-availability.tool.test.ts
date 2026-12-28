@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDataAvailabilityTool } from '@/mcp-server/tools/definitions/get-data-availability.tool.js';
 import {
@@ -18,6 +18,7 @@ import {
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-meta');
 const readFixture = (name: string) => readFileSync(join(FIXTURES, name), 'utf8');
@@ -129,12 +130,14 @@ describe('getDataAvailabilityTool', () => {
       expect(text).not.toContain('No data availability records found');
       if (nextOffset !== undefined) expect(text).toContain(`offset=${nextOffset}`);
       else expect(text).not.toContain('Continue with');
-      if (offset === 5 || offset === 8) {
-        const notice =
-          'This offset is past the end of the matching datasets. The largest offset that returns a row is 4.';
-        expect(run.structuredContent).toMatchObject({ notice });
-        expect(text).toContain(notice);
-      } else expect(run.structuredContent).not.toHaveProperty('notice');
+      const index =
+        'This index covers HS. Use classification "SS" to browse all published SITC editions.';
+      const notice =
+        offset >= 5
+          ? `This offset is past the end of the matching datasets. The largest offset that returns a row is 4. ${index}`
+          : index;
+      expect(run.structuredContent).toMatchObject({ notice });
+      expect(textOf(run)).toContain(notice);
     }
     expect(seen).toEqual([1, 2, 3, 4, 5]);
   });
@@ -433,6 +436,120 @@ describe('getDataAvailabilityTool against the availability endpoint', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it.each([
+    { reporterCode: 842, classificationCode: 'H5' },
+    { reporterCode: 842, period: ' ', classificationCode: 'H5' },
+    { period: '2021', classificationCode: 'H5' },
+  ])('rejects an ambiguous dataset identity before inferring gaps (%j)', async (sparse) => {
+    fetchMock.mockImplementation(async () =>
+      Response.json({
+        data: [{ reporterCode: 842, period: 2022, classificationCode: 'H6' }, sparse],
+      }),
+    );
+    const run = await runToolContract(getDataAvailabilityTool, {
+      reporter_code: [842, 276],
+      period: ['2021', '2022'],
+    });
+    expect(run.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_upstream_response' } },
+    });
+    expect(textOf(run)).toContain('invalid_upstream_response');
+    expect(textOf(run)).not.toMatch(/Missing periods|Reporters without records/);
+  });
+
+  it('recovers omitted keys only from a unique selector on both surfaces', async () => {
+    fetchMock.mockImplementation(async () =>
+      Response.json({ data: [{ classificationCode: 'H6' }] }),
+    );
+    const run = await runToolContract(getDataAvailabilityTool, {
+      reporter_code: [276, '276'],
+      period: ['2022', '2022'],
+    });
+    expect(run.structuredContent).toMatchObject({
+      datasets: [{ reporterCode: 276, period: '2022' }],
+    });
+    expect(run.structuredContent).not.toHaveProperty('reportersWithoutRecords');
+    expect(textOf(run)).toContain('(276) | 2022');
+  });
+
+  it('preserves the HS page if SITC stalls and propagates cancellation during the same read', async () => {
+    vi.useFakeTimers();
+    try {
+      const args = { reporter_code: 842, period: ['1985', '2022'] };
+      for (const cancel of [false, true]) {
+        const controller = new AbortController();
+        const started = Promise.withResolvers<void>();
+        fetchMock.mockImplementation(async (input, init) => {
+          if (new URL(String(input)).pathname.endsWith('/HS'))
+            return Response.json({
+              data: [{ reporterCode: 842, period: 2022, classificationCode: 'H6' }],
+            });
+          started.resolve();
+          return new Promise<Response>((_, reject) =>
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            }),
+          );
+        });
+        const pending = runToolContract(getDataAvailabilityTool, args, {
+          context: { signal: controller.signal },
+        });
+        await started.promise;
+        if (cancel) controller.abort(new DOMException('Cancelled by caller', 'AbortError'));
+        else await vi.advanceTimersByTimeAsync(10_001);
+        const run = await pending;
+        if (cancel) {
+          expect(run.structuredContent).toMatchObject({
+            error: { code: JsonRpcErrorCode.RequestCancelled },
+          });
+          expect(textOf(run)).toContain('Cancelled by caller');
+        } else {
+          expect(run.structuredContent).toMatchObject({
+            datasets: [{ classificationCode: 'H6' }],
+            notice: expect.stringContaining('Could not check SITC'),
+          });
+          expect(textOf(run)).toContain('Could not check SITC');
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses all HS rows once for SITC guidance, excluding original HS and unrelated years even past the last page', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const edition = new URL(String(input)).pathname.split('/').at(-1);
+      const germany = { reporterCode: 276, reporterDesc: 'Germany', period: 2022 };
+      const iraq = { reporterCode: 368, reporterDesc: 'Iraq', period: 2006 };
+      return Response.json({
+        data:
+          edition === 'HS'
+            ? [{ ...germany, classificationCode: 'H6', isOriginalClassification: true }]
+            : edition === 'S4'
+              ? [{ ...germany, classificationCode: 'S4', isOriginalClassification: false }]
+              : edition === 'S3'
+                ? [
+                    { ...iraq, classificationCode: 'S3' },
+                    { ...iraq, period: 2005, classificationCode: 'S3' },
+                  ]
+                : [],
+      });
+    });
+    const run = await runToolContract(getDataAvailabilityTool, {
+      period: ['2006', '2022'],
+      offset: 1,
+    });
+    expect(run.structuredContent).toMatchObject({
+      datasets: [],
+      totalDatasets: 1,
+      notice: expect.stringContaining('Iraq (368)'),
+    });
+    expect(textOf(run)).toContain('S3 (origin unknown)');
+    expect(textOf(run)).toContain('past the end');
+    expect(textOf(run)).not.toMatch(/2005|S4|classification: "SS"/);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([
     [{}, 'EB', 'EB02'],
     [{ classification: '  ' }, 'EB', 'EB02'],
     [{ classification: ' eb ' }, 'EB', 'EB02'],
@@ -531,7 +648,10 @@ describe('getDataAvailabilityTool against the availability endpoint', () => {
   ])('requests %j at %s', async (args, pathname) => {
     const run = await runToolContract(getDataAvailabilityTool, args);
     expect(run.isError).not.toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(new URL(String(fetchMock.mock.calls[1]?.[0])).pathname).toBe(
+      pathname.replace('/HS', '/SS'),
+    );
     const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
     expect(url.pathname).toBe(pathname);
     expect(url.searchParams.get('period')).toBe('period' in args ? args.period : null);
@@ -545,6 +665,125 @@ describe('getDataAvailabilityTool against the availability endpoint', () => {
     });
     expect(run.isError).toBe(true);
     expect(run.structuredContent).toMatchObject({ error: { code: -32602 } });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps only SITC editions from a mixed reporter response, including both original and converted rows', async () => {
+    fetchMock.mockImplementation(async () =>
+      Response.json({
+        data: [
+          ...['B4', 'B5', 'H6', 'S4'].map((classificationCode) => ({
+            reporterCode: 276,
+            period: 2022,
+            classificationCode,
+          })),
+          {
+            reporterCode: 842,
+            period: 1985,
+            classificationCode: 'S2',
+            isOriginalClassification: true,
+          },
+          {
+            reporterCode: 842,
+            period: 1985,
+            classificationCode: 'S1',
+            isOriginalClassification: false,
+          },
+        ],
+      }),
+    );
+    const run = await runToolContract(getDataAvailabilityTool, {
+      classification: ' ss ',
+      reporter_code: [842, 276],
+    });
+    expect(run.structuredContent).toMatchObject({
+      totalDatasets: 3,
+      datasets: [
+        { classificationCode: 'S4' },
+        { classificationCode: 'S1', isOriginalClassification: false },
+        { classificationCode: 'S2', isOriginalClassification: true },
+      ],
+    });
+    expect(textOf(run)).toContain('276) | 2022 | S4');
+    expect(textOf(run)).not.toMatch(/H6|B4|B5/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('computes missing pairs across the filtered union before paging and separates absent reporters', async () => {
+    fetchMock.mockImplementation(async () =>
+      Response.json({
+        data: [
+          { reporterCode: 276, period: 2022, classificationCode: 'S4' },
+          { reporterCode: 276, period: 1995, classificationCode: 'H0' },
+          { reporterCode: 842, period: 1995, classificationCode: 'S2' },
+          { reporterCode: 842, period: 1995, classificationCode: 'S1' },
+          { reporterCode: 56, period: 2022, classificationCode: 'H6' },
+        ],
+      }),
+    );
+    for (const offset of [0, 1, 2, 3]) {
+      const run = await runToolContract(getDataAvailabilityTool, {
+        classification: 'SS',
+        reporter_code: [276, 842, 56, 276],
+        period: ['1995', '2022', '1995'],
+        limit: 1,
+        offset,
+      });
+      expect(run.structuredContent).toMatchObject({
+        totalDatasets: 3,
+        shown: offset === 3 ? 0 : 1,
+        reportersWithoutRecords: [{ reporterCode: 56 }],
+        periodGaps: [
+          { reporterCode: 276, period: '1995' },
+          { reporterCode: 842, period: '2022' },
+        ],
+      });
+      expect(textOf(run)).toContain('276 (1995)');
+      expect(textOf(run)).toContain('842 (2022)');
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(Object.fromEntries(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams)).toEqual({
+      period: '1995,2022',
+      reporterCode: '276,842,56',
+    });
+  });
+
+  it.each([
+    [{ type_code: 'S' }, ['2012', '2013'], 'S/A/EB'],
+    [{ classification: 'S2' }, ['202201', '202202'], 'C/M/S2'],
+  ] as const)(
+    'checks %j periods together and only diagnoses gaps for explicit reporters',
+    async (args, period, path) => {
+      fetchMock.mockImplementation(async () =>
+        Response.json({ data: [{ reporterCode: 276, period: period[0] }] }),
+      );
+      const run = await runToolContract(getDataAvailabilityTool, {
+        ...args,
+        period: [...period],
+        reporter_code: 276,
+      });
+      expect(run.structuredContent).toMatchObject({
+        periodGaps: [{ reporterCode: 276, period: period[1] }],
+      });
+      expect(textOf(run)).toContain(`276 (${period[1]})`);
+      expect(new URL(String(fetchMock.mock.calls[0]?.[0])).pathname).toBe(
+        `/public/v1/getDA/${path}`,
+      );
+      const all = await runToolContract(getDataAvailabilityTool, { ...args, period: [...period] });
+      expect(all.isError).not.toBe(true);
+      expect(all.structuredContent).not.toHaveProperty('periodGaps');
+    },
+  );
+
+  it.each([
+    { period: [] },
+    { period: ['2022', '202201'] },
+    { period: ['202201'], freq: 'A' },
+    { period: ['202213'] },
+  ])('rejects %j before I/O', async (args) => {
+    const run = await runToolContract(getDataAvailabilityTool, args);
+    expect(run.structuredContent).toMatchObject({ error: { code: -32602 } });
+    expect(textOf(run)).toContain('period');
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -608,13 +847,16 @@ describe('getDataAvailabilityTool multi-reporter queries (#96)', () => {
     vi.restoreAllMocks();
   });
 
-  it('sends one deduplicated getDA call and reports missing reporters on both surfaces', async () => {
+  it('sends one deduplicated HS call and checks SITC only for the missing reporter', async () => {
     const run = await runToolContract(getDataAvailabilityTool, {
       reporter_code: [152, 32, 152, 156, 704],
       period: '2025',
     });
     expect(run.isError).not.toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const sitc = new URL(String(fetchMock.mock.calls[1]?.[0]));
+    expect(sitc.pathname).toBe('/public/v1/getDA/C/A/SS');
+    expect(sitc.searchParams.get('reporterCode')).toBe('704');
     const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
     expect(url.pathname).toBe('/public/v1/getDA/C/A/HS');
     expect(url.searchParams.get('reporterCode')).toBe('152,32,156,704');
@@ -758,24 +1000,31 @@ describe('getDataAvailabilityTool reporting basis (#95)', () => {
       fetchMock.mockClear();
       const run = await runToolContract(getDataAvailabilityTool, args);
       expect(run.isError).not.toBe(true);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual([
+        '/public/v1/getDA/C/A/HS',
+        '/public/v1/getDA/C/A/SS',
+      ]);
       const output = getDataAvailabilityTool.output.parse(run.structuredContent);
       for (const ds of output.datasets) expect(ds).not.toHaveProperty('reportingBasis');
     }
 
     fetchMock.mockReset();
-    fetchMock.mockResolvedValue(Response.json({ data: [] }));
+    fetchMock.mockImplementation(async () => Response.json({ data: [] }));
     const empty = await runToolContract(getDataAvailabilityTool, {
       reporter_code: 999,
       include_reporting_basis: true,
     });
     expect(empty.isError).not.toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual([
+      '/public/v1/getDA/C/A/HS',
+      '/public/v1/getDA/C/A/SS',
+    ]);
   });
 
   it('attaches Chile/China 2019-2023 reportingBasis by datasetCode, selects newest publicationDate, and renders on both surfaces', async () => {
     fetchMock.mockImplementation(async (input) => {
       const url = new URL(String(input));
+      if (url.pathname.endsWith('/SS')) return Response.json({ data: [] });
       if (url.pathname === '/public/v1/getDA/C/A/HS') {
         return new Response(readFixture('getDA-C-A-HS-152-156-2019-2023.json'), {
           headers: { 'content-type': 'application/json' },
@@ -794,7 +1043,8 @@ describe('getDataAvailabilityTool reporting basis (#95)', () => {
       include_reporting_basis: true,
     });
     expect(run.isError).not.toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(new URL(String(fetchMock.mock.calls[2]?.[0])).pathname).toBe('/public/v1/getDA/C/A/SS');
     const metaUrl = new URL(String(fetchMock.mock.calls[1]?.[0]));
     expect(metaUrl.pathname).toBe('/public/v1/getMetadata/C/A/HS');
     expect(metaUrl.searchParams.get('reporterCode')).toBe('152,156');

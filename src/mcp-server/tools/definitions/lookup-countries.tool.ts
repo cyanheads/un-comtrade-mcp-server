@@ -10,7 +10,7 @@ import { getComtradeReferenceService } from '@/services/comtrade-reference/comtr
 export const lookupCountriesTool = tool('comtrade_lookup_countries', {
   title: 'Lookup Countries / Areas',
   description:
-    'Resolve country and area names to Comtrade M49 numeric codes used in all data queries. Accepts a partial or full name, an official name (e.g. "Republic of Korea"), a common name (e.g. "UK", "Turkey"), or an ISO alpha-2/alpha-3 code (e.g. "USA", "US"), ignoring case and accents; exact matches are listed before partial ones. Returns matching entries with their numeric code, ISO identifiers, a validAsReporter flag, and validity dates; within the exact and partial groups, historical entities such as Fed. Rep. of Germany (...1990) are listed after current ones. World (code 0) is a valid partner but not a valid reporter, while some groupings, such as the European Union (97), do report — check validAsReporter. Use this before any trade data tool that requires reporter_code or partner_code. To aggregate across all partners, use partner code 0 (World) — no lookup needed.',
+    'Resolve a country or area by Comtrade numeric code, ISO alpha-2/alpha-3 code, partial name, common name or official name in either order. Numeric queries lead with the requested code, even if expired, except that 158 leads with goods code 490. Exact names and ISO codes precede partial matches. Check validAsReporter and validity dates before using reporter_code or partner_code. World (0) aggregates all partners and cannot report. Some groups, including the European Union (97), can report.',
   annotations: { readOnlyHint: true, openWorldHint: false },
 
   input: z.object({
@@ -19,10 +19,10 @@ export const lookupCountriesTool = tool('comtrade_lookup_countries', {
       .trim()
       .min(
         1,
-        'Enter a country or area name or an ISO alpha-2/alpha-3 code, e.g. "Germany" or "DEU".',
+        'Enter a country or area name or an ISO alpha-2/alpha-3 code, or use a Comtrade numeric code such as "276".',
       )
       .describe(
-        'Country or area to find by name, name fragment, official or common name, or ISO alpha-2/alpha-3 code. Case, accents, and surrounding spaces are ignored. Name matching also treats St/St. as Saint, reads & as and, and ignores punctuation (hyphens, periods, apostrophes) and the words "and" and "the", so spellings like "Bosnia and Herzegovina", "Trinidad & Tobago", "The Netherlands", "Guinea Bissau", and "U.S.A." match. Examples: "Germany", "DEU", "DE", "south korea", "Turkiye", "St. Lucia".',
+        'Country or area by name, name fragment, ISO alpha-2/alpha-3 code or one to three digits for a Comtrade area code ("076" and "76" both find Brazil). Four-digit years search historical names. Case, accents and surrounding spaces are ignored. Names accept St/St. for Saint, & for and, punctuation variants and inverted official forms like "Korea, Rep." and "Hong Kong SAR, China".',
       ),
     role: z
       .enum(['reporter', 'partner', 'any'])
@@ -79,7 +79,7 @@ export const lookupCountriesTool = tool('comtrade_lookup_countries', {
           .describe('A country or area entry with its Comtrade M49 code and identifiers.'),
       )
       .describe(
-        'Matching entries, plus entries sharing an ISO-3 code with a match and the code under which UN Comtrade publishes a match’s goods trade (490 Other Asia, nes for 158 Taiwan, Province of China). Exact matches (a common name, ISO code, name, or official long-form name equal to the query) come before partial-name matches, and an entry a match pulls in ranks with that match. Within each rank, reporter-valid entries come first, then current before expired (entryExpiredDate before today), then name and code.',
+        'Matches include ISO-3 siblings. A numeric lookup leads with that code even if expired, except that 158 Taiwan, Province of China leads with its goods code 490 Other Asia, nes. Exact names and ISO codes precede partial matches, with siblings at the same rank. Within a rank, reporter-valid entries come first, then current before expired, then name and code.',
       ),
     totalMatches: z.number().describe('Total number of matching entries.'),
   }),
@@ -127,6 +127,10 @@ export const lookupCountriesTool = tool('comtrade_lookup_countries', {
           const groups = excluded.some(groupExcluded) ? ' and include_groups=true' : '';
           ctx.enrich.notice(
             `Matches for "${query}" were excluded by role="${input.role}": ${entries}. Retry with role="any"${groups} to list them.`,
+          );
+        } else if (/^\d{1,3}$/.test(input.query)) {
+          ctx.enrich.notice(
+            `Unknown area code "${query}" in the Comtrade reference catalog. Try the area name or ISO code.`,
           );
         } else {
           ctx.enrich.notice(

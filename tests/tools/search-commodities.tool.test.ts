@@ -9,7 +9,6 @@ import {
   createMockContext,
   getEnrichment,
   type MockContextLogger,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchCommoditiesTool } from '@/mcp-server/tools/definitions/search-commodities.tool.js';
@@ -17,6 +16,7 @@ import {
   ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const mockConfig = {} as Parameters<typeof initComtradeReferenceService>[0];
 const mockStorage = {} as Parameters<typeof initComtradeReferenceService>[1];
@@ -141,6 +141,43 @@ describe('searchCommoditiesTool', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('keeps paging and counts within the selected aggregation level', async () => {
+    const args = { query: 'data processing', limit: 1 };
+    const first = await runToolContract(searchCommoditiesTool, args);
+    expect(page(first)).toMatchObject({
+      matches: [{ id: '8471' }],
+      totalMatches: 2,
+      nextOffset: 1,
+    });
+    expect(contentText(first)).toContain('**8471**');
+    const second = await runToolContract(searchCommoditiesTool, {
+      ...args,
+      query: 'data–processing',
+      offset: 1,
+    });
+    expect(page(second)).toMatchObject({ matches: [{ id: '847130' }], totalMatches: 2 });
+    expect(contentText(second)).toContain('**847130**');
+    expect(contentText(second)).not.toContain('Matches by term');
+  });
+
+  it('reports distinct standalone term counts, including zero, without extra fetches', async () => {
+    const result = await runToolContract(searchCommoditiesTool, {
+      query: 'data-processing/coffée coffee 84',
+      aggr_level: 4,
+    });
+    const hint = 'Matches by term: data-processing (1), coffee (0), 84 (1).';
+    expect(result.structuredContent).toMatchObject({
+      matches: [],
+      notice: expect.stringContaining(hint),
+    });
+    expect(contentText(result)).toContain(hint);
+    expect(fetch).not.toHaveBeenCalled();
+    for (const query of ['zzz yyy', 'coffee coffee', 'HS 90-99']) {
+      const empty = await runToolContract(searchCommoditiesTool, { query, aggr_level: 4 });
+      expect(contentText(empty)).not.toContain('Matches by term');
+    }
   });
 
   it('matches all commodity terms in any order', async () => {
@@ -517,7 +554,7 @@ describe('searchCommoditiesTool', () => {
   it('trims and uppercases classification before searching and checking SITC levels', async () => {
     const search = vi
       .spyOn(ComtradeReferenceService.prototype, 'searchCommodityCodes')
-      .mockResolvedValue([]);
+      .mockResolvedValue({ matches: [] });
     const hs = await runToolContract(searchCommoditiesTool, {
       query: '01',
       classification: ' h3 ',
@@ -573,7 +610,7 @@ describe('searchCommoditiesTool', () => {
   ])('still searches %s in %s', async (query, classification) => {
     const search = vi
       .spyOn(ComtradeReferenceService.prototype, 'searchCommodityCodes')
-      .mockResolvedValue([]);
+      .mockResolvedValue({ matches: [] });
     const result = await runToolContract(searchCommoditiesTool, { query, classification });
     expect(result.isError).not.toBe(true);
     expect(search).toHaveBeenCalledWith(query, classification, undefined, expect.anything());

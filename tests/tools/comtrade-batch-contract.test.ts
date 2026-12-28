@@ -2,7 +2,7 @@
  * @fileoverview Both-surface contracts for defaults, read caps, and coverage notices.
  * @module tests/tools/comtrade-batch-contract.test
  */
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as serverConfig from '@/config/server-config.js';
 import { getDataAvailabilityTool } from '@/mcp-server/tools/definitions/get-data-availability.tool.js';
@@ -26,6 +26,7 @@ import {
   ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const config = {} as Parameters<typeof initComtradeDataService>[0];
 const storage = {} as Parameters<typeof initComtradeDataService>[1];
@@ -164,6 +165,7 @@ it('capped empty balance explains uncertainty in its no_data error', async () =>
 it.each(['S1', 'S2', 'S3', 'S4', 'SS'])(
   'balance forwards goods %s and discloses capped/reference results',
   async (classification) => {
+    vi.spyOn(ComtradeDataService.prototype, 'balanceRequestsPerPeriod').mockReturnValue(2);
     const spy = vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockResolvedValue({
       records: [record],
       totalCount: 500,
@@ -191,6 +193,33 @@ it.each(['S1', 'S2', 'S3', 'S4', 'SS'])(
     expect(JSON.stringify(result.content)).toContain('Reference descriptions unavailable');
   },
 );
+it('returns unrounded goods unit values only for known value and positive net weight', async () => {
+  const { primaryValue: _, ...missing } = record;
+  const records = [
+    { ...record, primaryValue: 5977169197.71, netWgt: 120435360, isNetWgtEstimated: true },
+    { ...record, primaryValue: 0, netWgt: 10 },
+    { ...record, netWgt: 0 },
+    { ...record, netWgt: -1 },
+    { ...record, qty: 10, grossWgt: 10 },
+    { ...missing, netWgt: 1 },
+  ].map((entry, partnerCode) => ({ ...entry, partnerCode }));
+  vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockResolvedValue({
+    records,
+    totalCount: 6,
+    truncated: false,
+  });
+  const args = { reporter_code: 842, flow_code: 'X', period: ['2022'] };
+  const result = await runToolContract(getTradeFlowsTool, args);
+  const rows = getTradeFlowsTool.output.parse(result.structuredContent).records;
+  expect(rows[0]).toMatchObject({ unitValueUsdPerKg: 49.629686810501504, isNetWgtEstimated: true });
+  expect(rows[1]).toMatchObject({ unitValueUsdPerKg: 0 });
+  for (const entry of rows.slice(2)) expect(entry).not.toHaveProperty('unitValueUsdPerKg');
+  expect(JSON.stringify(result.content)).toContain('49.629686810501504');
+  expect(JSON.stringify(await runToolContract(getServicesTradeTool, args))).not.toContain(
+    'unitValueUsdPerKg',
+  );
+});
+
 it('SITC flows preserve levels without HS labels and disclose reference failure on both surfaces', async () => {
   vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockResolvedValue({
     records: [record],
@@ -214,9 +243,12 @@ it('SITC flows preserve levels without HS labels and disclose reference failure 
     expect(JSON.stringify(surface)).toContain('Reference descriptions unavailable');
 });
 it('bounded arrays serve their caps and name unserved inputs on both surfaces', async () => {
-  const spy = vi
-    .spyOn(ComtradeDataService.prototype, 'fetchTradeData')
-    .mockResolvedValue({ records: [record], totalCount: 1, truncated: false });
+  vi.spyOn(ComtradeDataService.prototype, 'balanceRequestsPerPeriod').mockReturnValue(2);
+  const spy = vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockResolvedValue({
+    records: [{ ...record, period: '2000' }],
+    totalCount: 1,
+    truncated: false,
+  });
   const runs = [
     await runToolContract(getTradeFlowsTool, {
       reporter_code: 842,
@@ -412,6 +444,7 @@ it('trade flows disclose missing served codes alongside the World warning and ed
 });
 
 it('balance checks both flows in retained periods and keeps the requested commodity list', async () => {
+  vi.spyOn(ComtradeDataService.prototype, 'balanceRequestsPerPeriod').mockReturnValue(2);
   vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockImplementation(async (query) =>
     query.flowCode === 'X'
       ? {
@@ -456,6 +489,7 @@ it.each([
 ])(
   'balance omits edition guidance for uncertain slices ($editions, $truncated)',
   async ({ editions, truncated, missing }) => {
+    vi.spyOn(ComtradeDataService.prototype, 'balanceRequestsPerPeriod').mockReturnValue(2);
     vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockImplementation(async (query) => {
       const isImport = query.flowCode === 'M';
       const classificationCode = editions[isImport ? 1 : 0];
@@ -483,9 +517,11 @@ it.each([
 
 it('authenticated access serves 12 periods for every period-batching tool', async () => {
   const spy = vi.spyOn(ComtradeDataService.prototype, 'periodsPerCall').mockReturnValue(12);
-  const fetchSpy = vi
-    .spyOn(ComtradeDataService.prototype, 'fetchTradeData')
-    .mockResolvedValue({ records: [record], totalCount: 1, truncated: false });
+  const fetchSpy = vi.spyOn(ComtradeDataService.prototype, 'fetchTradeData').mockResolvedValue({
+    records: [{ ...record, period: '2000' }],
+    totalCount: 1,
+    truncated: false,
+  });
   for (const [tool, args] of [
     [getTradeFlowsTool, { reporter_code: 842, flow_code: 'X', period: periods }],
     [getTradeBalanceTool, { reporter_code: 842, period: periods }],
@@ -536,15 +572,15 @@ it.each([
   }
 });
 it('catalog searches serve oversized limits as exact pages that continue by nextOffset', async () => {
-  vi.spyOn(ComtradeReferenceService.prototype, 'searchCommodityCodes').mockResolvedValue(
-    Array.from({ length: 220 }, (_, i) => ({
+  vi.spyOn(ComtradeReferenceService.prototype, 'searchCommodityCodes').mockResolvedValue({
+    matches: Array.from({ length: 220 }, (_, i) => ({
       id: String(i),
       text: 'test',
       aggrLevel: 2,
       isLeaf: false,
       recommendedQueryCode: String(i),
     })),
-  );
+  });
   vi.spyOn(ComtradeReferenceService.prototype, 'getServiceCategories').mockResolvedValue({
     status: 'tagged',
     categories: Array.from({ length: 520 }, (_, i) => ({

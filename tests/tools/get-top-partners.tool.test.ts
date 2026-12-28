@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTopPartnersTool } from '@/mcp-server/tools/definitions/get-top-partners.tool.js';
 import {
@@ -14,12 +14,16 @@ import {
   initComtradeDataService,
   periodFailureError,
 } from '@/services/comtrade-data/comtrade-data-service.js';
-import { initComtradeMetaService } from '@/services/comtrade-meta/comtrade-meta-service.js';
+import {
+  ComtradeMetaService,
+  initComtradeMetaService,
+} from '@/services/comtrade-meta/comtrade-meta-service.js';
 import {
   ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const META_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-meta');
 const PREVIEW_FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'comtrade-preview');
@@ -96,6 +100,8 @@ describe('getTopPartnersTool', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     initComtradeDataService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+    vi.spyOn(ComtradeMetaService.prototype, 'getDataAvailability').mockResolvedValue([]);
     initComtradeReferenceService(mockConfig, mockStorage);
     fetchMock = vi
       .spyOn(ComtradeDataService.prototype, 'fetchTradeData')
@@ -698,6 +704,32 @@ describe('getTopPartnersTool HS edition diagnosis (#89) and classificationCode (
       totalPartners: 0,
       classificationCode: 'H6',
     });
+  });
+
+  it('points to a specific converted edition without claiming original SITC', async () => {
+    vi.stubGlobal('fetch', async (input: string) =>
+      Response.json({
+        count: 0,
+        data: new URL(input).pathname.endsWith('/SS')
+          ? [
+              {
+                reporterCode: 842,
+                reporterDesc: 'USA',
+                period: 1985,
+                classificationCode: 'S1',
+                isOriginalClassification: false,
+              },
+            ]
+          : [],
+      }),
+    );
+    const result = await run({ reporter_code: 842, period: '1985', flow_code: 'X' });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining('S1 (converted)'),
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('USA (842) 1985');
+    expect(text).not.toContain('SS');
   });
 
   it('explains HS edition mismatch for empty China 2022 854140, skips getDA for partner-only 250, keeps availability for 090111, and degrades on failure (#89)', async () => {

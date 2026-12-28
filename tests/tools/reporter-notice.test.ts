@@ -3,14 +3,28 @@
  * @module tests/tools/reporter-notice.test
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getDataAvailabilityTool } from '@/mcp-server/tools/definitions/get-data-availability.tool.js';
+import { getServicesTradeTool } from '@/mcp-server/tools/definitions/get-services-trade.tool.js';
+import { getTradeBalanceTool } from '@/mcp-server/tools/definitions/get-trade-balance.tool.js';
+import { getTradeFlowsTool } from '@/mcp-server/tools/definitions/get-trade-flows.tool.js';
 import {
   counterpartNotices,
   mixedPartnerBreakdownNotice,
   partnerCounterpartNotice,
   reporterCounterpartNotice,
 } from '@/mcp-server/tools/reporter-notice.js';
+import {
+  getComtradeDataService,
+  initComtradeDataService,
+} from '@/services/comtrade-data/comtrade-data-service.js';
+import {
+  getComtradeMetaService,
+  initComtradeMetaService,
+} from '@/services/comtrade-meta/comtrade-meta-service.js';
+import { initComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 /** A partner-only status naming the reporter-valid entry with the same ISO-3 identity. */
 function iso3(
@@ -61,6 +75,9 @@ describe('counterpart notices', () => {
     { selected: undefined, returned: [], warned: false },
     { selected: 0, returned: [0, 156], warned: false },
     { selected: 156, returned: [0, 156], warned: false },
+    { selected: [0, 156], returned: [156, 0], warned: true },
+    { selected: [0, 156], returned: [156], warned: false },
+    { selected: [156, 826], returned: [826, 156], warned: false },
   ])('warns only on mixed breakdowns ($selected, $returned)', ({ selected, returned, warned }) => {
     const notice = mixedPartnerBreakdownNotice(
       selected,
@@ -234,5 +251,193 @@ describe('counterpart notices', () => {
     ])('returns %s', (_case, reporterCode, partnerCode, sentences) => {
       expect(counterpartNotices(reference, reporterCode, partnerCode)).toStrictEqual(sentences);
     });
+  });
+});
+
+describe('counterparts for completed gaps within a series', () => {
+  const current = {
+    reporterCode: 56,
+    reporterDesc: 'Belgium',
+    partnerCode: 0,
+    partnerDesc: 'World',
+    period: '1999',
+    cmdCode: 'TOTAL',
+    cmdDesc: 'Total',
+    flowCode: 'X',
+    primaryValue: 0,
+  };
+  const series = { reporter_code: 56, period: ['1995', '1999'] };
+  const areas = [
+    { id: 56, text: 'Belgium', reporterCodeIsoAlpha3: 'BEL', entryEffectiveDate: '1999-01-01' },
+    {
+      id: 58,
+      text: 'Belgium-Luxembourg',
+      reporterCodeIsoAlpha3: 'BEL',
+      entryExpiredDate: '1998-12-31',
+    },
+    {
+      id: 643,
+      text: 'Russian Federation',
+      reporterCodeIsoAlpha3: 'RUS',
+      entryEffectiveDate: '1992-01-01',
+    },
+    { id: 490, text: 'Other Asia, nes' },
+  ];
+
+  beforeEach(async () => {
+    const config = {} as Parameters<typeof initComtradeDataService>[0];
+    const storage = {} as Parameters<typeof initComtradeDataService>[1];
+    initComtradeDataService(config, storage);
+    initComtradeMetaService(config, storage);
+    const ref = initComtradeReferenceService(config, storage);
+    vi.stubGlobal('fetch', async (url: string) => {
+      const file = new URL(url).pathname.split('/').at(-1);
+      if (file === 'Reporters.json') return Response.json(areas);
+      if (file === 'partnerAreas.json')
+        return Response.json([...areas, { id: 158, text: 'Taiwan' }]);
+      if (file === 'HS.json' || file === 'EB.json')
+        return Response.json([{ id: 'TOTAL', text: 'Total' }]);
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    await ref.initialize();
+    vi.spyOn(getComtradeDataService(), 'fetchTradeData').mockResolvedValue({
+      records: [current],
+      totalCount: 1,
+      truncated: false,
+    });
+    vi.spyOn(getComtradeMetaService(), 'getDataAvailability').mockResolvedValue([]);
+  });
+  afterEach(() => {
+    getComtradeDataService().dispose();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('names both area codes before paging a goods series and skips unserved periods', async () => {
+    vi.mocked(getComtradeDataService().fetchTradeData).mockResolvedValue({
+      records: [current],
+      totalCount: 1,
+      truncated: false,
+      failedPeriods: [{ period: '1996', reason: 'deadline_exceeded' }],
+    });
+    const run = await runToolContract(getTradeFlowsTool, {
+      ...series,
+      period: ['1995', '1996', '1999'],
+      flow_code: 'X',
+      partner_code: 0,
+      offset: 1,
+    });
+    expect(run.structuredContent).toMatchObject({
+      records: [],
+      unservedPeriods: ['1996'],
+      periodGaps: [
+        { period: '1995', reporterCode: 56, cmdCodes: ['TOTAL'], suggestedReporterCode: 58 },
+      ],
+    });
+    for (const surface of [run.content, run.structuredContent]) {
+      expect(JSON.stringify(surface)).toMatch(/1995.*56.*Belgium.*58.*Belgium-Luxembourg/);
+    }
+  });
+
+  it('distinguishes an expired partner from a reporter with no applicable sibling', async () => {
+    vi.mocked(getComtradeDataService().fetchTradeData).mockResolvedValue({
+      records: [{ ...current, reporterCode: 643, partnerCode: 56, period: '199901' }],
+      totalCount: 1,
+      truncated: false,
+    });
+    const run = await runToolContract(getTradeFlowsTool, {
+      reporter_code: 643,
+      partner_code: 56,
+      period: ['199101', '199901'],
+      flow_code: 'X',
+    });
+    expect(run.structuredContent).toMatchObject({
+      periodGaps: [{ period: '199101', reporterCode: 643, suggestedPartnerCode: 58 }],
+    });
+    expect(JSON.stringify(run.structuredContent)).not.toContain('suggestedReporterCode');
+    expect(JSON.stringify(run.content)).toMatch(/199101.*56.*Belgium.*58.*Belgium-Luxembourg/);
+  });
+
+  it('supplies a balance counterpart instead of generic publication advice', async () => {
+    const run = await runToolContract(getTradeBalanceTool, series);
+    expect(run.structuredContent).toMatchObject({
+      periods: [{ period: '1995', suggestedReporterCode: 58 }, { period: '1999' }],
+    });
+    for (const surface of [run.content, run.structuredContent]) {
+      expect(JSON.stringify(surface)).toMatch(/1995.*56.*Belgium.*58.*Belgium-Luxembourg/);
+      expect(JSON.stringify(surface)).not.toContain('check whether it is published');
+    }
+  });
+
+  it('uses the services partner route and keeps the simple period array', async () => {
+    vi.mocked(getComtradeDataService().fetchTradeData).mockResolvedValue({
+      records: [{ ...current, partnerCode: 490, partnerDesc: 'Other Asia, nes', cmdCode: 'S' }],
+      totalCount: 1,
+      truncated: false,
+    });
+    const run = await runToolContract(getServicesTradeTool, {
+      ...series,
+      partner_code: 490,
+      flow_code: 'X',
+    });
+    expect(run.structuredContent).toMatchObject({ periodsWithoutRecords: ['1995'] });
+    for (const surface of [run.content, run.structuredContent]) {
+      expect(JSON.stringify(surface)).toMatch(/1995.*56.*Belgium.*58.*Belgium-Luxembourg/);
+      expect(JSON.stringify(surface)).toContain('partner_code 158');
+      expect(JSON.stringify(surface)).toContain('comtrade_get_data_availability');
+    }
+  });
+
+  it('keeps balance suggestions local to an empty pair and withholds them at the cap', async () => {
+    for (const truncated of [false, true]) {
+      vi.mocked(getComtradeDataService().fetchTradeData).mockResolvedValue({
+        records: [{ ...current, reporterCode: 490, period: '1995' }],
+        totalCount: truncated ? 500 : 1,
+        truncated,
+      });
+      const run = await runToolContract(getTradeBalanceTool, {
+        reporter_code: 490,
+        partner_code: [0, 56],
+        period: ['1995'],
+      });
+      expect(run.structuredContent).toMatchObject({
+        periods: [{ partnerCode: 0 }, { partnerCode: 56 }],
+      });
+      if (truncated) {
+        expect(JSON.stringify(run.structuredContent)).not.toContain('suggestedPartnerCode');
+        expect(JSON.stringify(run.content)).not.toContain('Belgium-Luxembourg');
+      } else {
+        expect(run.structuredContent).toMatchObject({
+          periods: [
+            expect.not.objectContaining({ suggestedPartnerCode: 58 }),
+            { partnerCode: 56, suggestedPartnerCode: 58 },
+          ],
+        });
+        expect(JSON.stringify(run.content)).toMatch(/1995.*56.*Belgium.*58.*Belgium-Luxembourg/);
+      }
+    }
+  });
+
+  it('reports the alternative for an availability gap independently of the page', async () => {
+    vi.mocked(getComtradeMetaService().getDataAvailability).mockResolvedValue([
+      {
+        reporterCode: 56,
+        reporterDesc: 'Belgium',
+        period: '1999',
+        freqCode: 'A',
+        typeCode: 'C',
+        classificationCode: 'S3',
+      },
+    ]);
+    const run = await runToolContract(getDataAvailabilityTool, {
+      ...series,
+      classification: 'S3',
+      offset: 1,
+    });
+    expect(run.structuredContent).toMatchObject({
+      datasets: [],
+      periodGaps: [{ period: '1995', reporterCode: 56, suggestedReporterCode: 58 }],
+    });
+    expect(JSON.stringify(run.content)).toMatch(/1995.*56.*Belgium.*58.*Belgium-Luxembourg/);
   });
 });

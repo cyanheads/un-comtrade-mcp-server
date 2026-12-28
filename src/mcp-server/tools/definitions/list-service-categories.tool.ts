@@ -48,7 +48,7 @@ export const listServiceCategoriesTool = tool('comtrade_list_service_categories'
       .trim()
       .optional()
       .describe(
-        'Description keyword, phrase, terms (separated by whitespace or /), or category code prefix. Text matching folds case, accents, curly quotes, Unicode dashes, and &/and, trims edge punctuation on terms, and matches terms in any order. Codes compare case-insensitively and keep their dots. Examples: "transport", "SA", "3.1", "insurance pension". Omit, or leave blank, to list all EB categories.',
+        'Description keyword, phrase, terms (separated by whitespace or /), or category code prefix. Search trims edge punctuation. Codes compare case-insensitively and keep their dots ("3.1"). If nothing matches within the selected parent, hyphens become spaces ("computer-services"). A phrase miss lists standalone term counts when any term matches. Omit or leave blank to list all EB categories.',
       ),
     parent_code: z
       .string()
@@ -110,6 +110,7 @@ export const listServiceCategoriesTool = tool('comtrade_list_service_categories'
     const listing = await getComtradeReferenceService().getServiceCategories(
       input.query,
       ctx.signal,
+      input.parent_code,
     );
     const categories: CategoryRow[] =
       listing.status === 'tagged'
@@ -126,18 +127,8 @@ export const listServiceCategoriesTool = tool('comtrade_list_service_categories'
             ...(parent && { parent }),
           }));
 
-    /**
-     * EB10's top level carries parent 200 from EB10.json and TOTAL from EB.json; either selects it.
-     * Compared case-insensitively: EB.json mixes uppercase SDMX codes with lowercase ones (3a.3).
-     */
-    const parentCode = input.parent_code?.toUpperCase();
-    const matches = parentCode
-      ? categories.filter(
-          (c) => c.parent?.toUpperCase() === parentCode || c.ebParent?.toUpperCase() === parentCode,
-        )
-      : categories;
-    const total = matches.length;
-    const page = matches.slice(input.offset, input.offset + input.limit);
+    const total = categories.length;
+    const page = categories.slice(input.offset, input.offset + input.limit);
     const nextOffset = input.offset + page.length;
 
     const notices: string[] = [];
@@ -147,6 +138,11 @@ export const listServiceCategoriesTool = tool('comtrade_list_service_categories'
       );
     }
     if (total === 0) {
+      if (listing.termCounts) {
+        notices.push(
+          `Matches by term: ${listing.termCounts.map(([term, count]) => `${escapeMarkdownInline(term)} (${count})`).join(', ')}.`,
+        );
+      }
       notices.push(
         `No EBOPS service categories matched${input.query ? ` "${escapeMarkdownInline(input.query)}"` : ''}${input.parent_code ? ` under parent "${escapeMarkdownInline(input.parent_code)}"` : ''}. Try a different keyword or remove the parent_code filter.`,
       );

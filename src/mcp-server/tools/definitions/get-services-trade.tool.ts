@@ -6,26 +6,46 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { selectorPolicy } from '@/config/tool-input.js';
 import {
   annualPeriodSchema,
   codeSchema,
   flowSchema,
   m49Schema,
   servicesClassificationSchema,
+  tradePartnerSchema,
 } from '@/mcp-server/tools/comtrade-input.js';
-import { mixedPartnerBreakdownNotice } from '@/mcp-server/tools/reporter-notice.js';
+import {
+  expandedSelector,
+  observeExpandedSelectors,
+} from '@/mcp-server/tools/expanded-selectors.js';
+import {
+  missingPartners,
+  partnerCoverageSchema,
+  partnerCoverageTrailer,
+} from '@/mcp-server/tools/partner-notice.js';
+import {
+  mixedPartnerBreakdownNotice,
+  periodCounterparts,
+} from '@/mcp-server/tools/reporter-notice.js';
 import {
   servicesEmptyNotice,
   servicesSchemeNotice,
 } from '@/mcp-server/tools/services-empty-notice.js';
 import {
+  MAX_ITEMS,
   observeExpandedTradeBatch,
+  selectAreas,
+  selectPeriods,
   tradeBatchArray,
 } from '@/mcp-server/tools/trade-batch-input.js';
 import {
   applyTradeLimit,
+  flowCoverage,
+  flowsWithoutRecordsSchema,
   formatTradePage,
   limitClampSchema,
+  renderFlowsWithoutRecords,
   renderLimitClamp,
   tradePage,
   tradePageInput,
@@ -36,6 +56,7 @@ import {
   getComtradeDataService,
   TRADE_DATA_DEADLINE_MS,
 } from '@/services/comtrade-data/comtrade-data-service.js';
+import { getComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
 
 const ServicesFlowRecordSchema = z
   .object({
@@ -131,21 +152,41 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
   input: z.object({
     ...tradePageInput,
     reporter_code: m49Schema.describe('M49 numeric code of the reporting country (0–999).'),
-    flow_code: flowSchema.describe('Trade flow: M=imports (debits), X=exports (credits).'),
+    flow_code: expandedSelector(
+      flowSchema.describe('Trade flow: M=imports (debits), X=exports (credits).'),
+      z
+        .union([
+          flowSchema.describe('One direction, M or X.'),
+          z.array(flowSchema).min(1).max(MAX_ITEMS).describe('Directions to retrieve together.'),
+        ])
+        .describe('One flow or a list. M=imports (debits), X=exports (credits).'),
+    ),
     period: tradeBatchArray(
       z.array(annualPeriodSchema).min(1),
       'period',
       'Annual periods YYYY. Serves the first 8 distinct periods keyless (12 with authenticated access); the rest, and any period whose request is rate limited, fails on a UN Comtrade server error or network failure, or runs out of time, are listed in unservedPeriods.',
     ),
-    partner_code: m49Schema
+    partner_code: tradePartnerSchema
       .optional()
       .describe(
-        'M49 partner code. Use 0 for all partners combined (World). Omitting it can return World alongside the partner breakdown.',
+        selectorPolicy === true
+          ? 'M49 partner code or list. Serves the first 20 distinct codes and lists the rest in unservedPartners. Omitting the filter can return World (0) alongside its components. Do not sum World with other partners.'
+          : 'M49 partner code. Use 0 for all partners combined (World). Omitting it can return World alongside the partner breakdown.',
       ),
-    service_code: codeSchema
+    service_code: expandedSelector(
+      codeSchema,
+      z.union([
+        codeSchema.describe('A single service category.'),
+        z
+          .array(codeSchema.min(1))
+          .min(1)
+          .max(MAX_ITEMS)
+          .describe('Service categories to retrieve together.'),
+      ]),
+    )
       .optional()
       .describe(
-        'Service category code in one scheme: "7" (EB10), "SG" (EB10S) and "260" (EB02) are each financial services. Under EB a code returns rows only for periods reported in its scheme; comtrade_list_service_categories lists codes with their schemes. Omit to get every category the reporter reported, at mixed levels: totals (200 for EB10 and EB02, S for EB10S) beside their components, so do not sum the rows.',
+        `Service category code${selectorPolicy === true ? ' or list. Serves the first 20 distinct codes and lists the rest in unservedServiceCodes' : ''}. Financial services use "7" (EB10), "SG" (EB10S) or "260" (EB02). Under EB a code returns rows only for periods reported in its scheme. Use comtrade_list_service_categories to check schemes. Omit to get every category the reporter reported, at mixed levels: totals (200 for EB10 and EB02, S for EB10S) beside their components, so do not sum the rows.`,
       ),
     classification: servicesClassificationSchema.describe(
       "Services classification. EB (default): each reporter-period as reported, in its own scheme (EB10, EB10S or EB02 codes). EB10 or EB02: UN Comtrade's conversion of reports from other schemes into that one; reports made in it stay under EB. EB10S has no converted series; its rows are served only under EB. Case-insensitive; blank means EB.",
@@ -170,6 +211,16 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
   }),
 
   enrichment: {
+    ...partnerCoverageSchema,
+    flowsWithoutRecords: flowsWithoutRecordsSchema,
+    unservedServiceCodes: z
+      .array(z.string())
+      .optional()
+      .describe('Distinct service codes beyond the first 20. Query them separately.'),
+    serviceCodesWithoutRecords: z
+      .array(z.string())
+      .optional()
+      .describe('Served codes from a list with no records. Omitted for capped or failed requests.'),
     limitClamp: limitClampSchema,
     referenceNotice: z
       .string()
@@ -196,6 +247,15 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
   },
 
   enrichmentTrailer: {
+    ...partnerCoverageTrailer,
+    flowsWithoutRecords: { render: renderFlowsWithoutRecords },
+    unservedServiceCodes: {
+      render: (codes) =>
+        codes ? `**Unserved service codes:** ${codes.join(', ')}. Query them separately.` : '',
+    },
+    serviceCodesWithoutRecords: {
+      render: (codes) => (codes ? `**Service codes without records:** ${codes.join(', ')}.` : ''),
+    },
     limitClamp: { render: renderLimitClamp },
     unservedPeriods: {
       render: (periods) =>
@@ -208,28 +268,45 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
   async handler(input, ctx) {
     const limit = applyTradeLimit(input.limit, ctx, 'comtrade_get_services_trade');
     observeExpandedTradeBatch(input, ctx, 'comtrade_get_services_trade');
+    if (
+      Array.isArray(input.partner_code) ||
+      Array.isArray(input.flow_code) ||
+      Array.isArray(input.service_code)
+    )
+      observeExpandedSelectors(ctx, 'comtrade_get_services_trade');
+    const { served: partners, unserved } = selectAreas(input.partner_code);
+    if (unserved.length) ctx.enrich({ unservedPartners: unserved });
+    const flows = Array.isArray(input.flow_code)
+      ? [...new Set(input.flow_code)]
+      : [input.flow_code];
+    const requested = Array.isArray(input.service_code)
+      ? [...new Set(input.service_code)]
+      : undefined;
+    const services = requested?.slice(0, 20);
+    if (requested && requested.length > 20)
+      ctx.enrich({ unservedServiceCodes: requested.slice(20) });
+    const cmdCode =
+      services?.join(',') ??
+      (typeof input.service_code === 'string' ? input.service_code : undefined);
     // One budget for the data fetch and the empty-result scheme lookup.
     const deadlineAt = Date.now() + TRADE_DATA_DEADLINE_MS;
     const { classification } = input;
     ctx.log.info('comtrade_get_services_trade', {
       reporter: input.reporter_code,
-      flow: input.flow_code,
+      flow: flows.join(','),
       classification,
       periods: input.period.length,
     });
 
     const svc = getComtradeDataService();
-    const periodCap = svc.periodsPerCall(1);
-    // Repeats are dropped before the cap, so they take no slot and a served period is never listed unserved.
-    const requestedPeriods = [...new Set(input.period)];
-    const periods = requestedPeriods.slice(0, periodCap);
+    const periods = selectPeriods(input.period, svc.periodsPerCall(1));
     const result = await svc.fetchTradeData(
       {
         reporterCode: input.reporter_code,
-        flowCode: input.flow_code,
-        period: periods.join(','),
-        ...(input.partner_code !== undefined && { partnerCode: input.partner_code }),
-        ...(input.service_code && { cmdCode: input.service_code }),
+        flowCode: flows.join(','),
+        period: periods.served.join(','),
+        ...(partners !== undefined && { partnerCode: partners }),
+        ...(cmdCode && { cmdCode }),
         typeCode: 'S',
         classificationCode: classification,
         freqCode: 'A',
@@ -239,20 +316,44 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
     );
     ctx.signal.throwIfAborted();
     if (result.referenceNotice) ctx.enrich({ referenceNotice: result.referenceNotice });
-    const failed = new Set(result.failedPeriods?.map((failure) => failure.period));
-    const unservedPeriods = [
-      ...periods.filter((period) => failed.has(period)),
-      ...requestedPeriods.slice(periodCap),
-    ];
+    const { failed, completedPeriods, unservedPeriods } = periods.coverage(result.failedPeriods);
     if (unservedPeriods.length > 0) ctx.enrich({ unservedPeriods });
 
     const notices = result.failedPeriods ? [describePeriodFailures(result.failedPeriods)] : [];
-    const mixedBreakdown = mixedPartnerBreakdownNotice(input.partner_code, result.records);
+    const mixedBreakdown = mixedPartnerBreakdownNotice(partners, result.records);
     if (mixedBreakdown) notices.push(mixedBreakdown);
-    const completedPeriods = periods.filter((period) => !failed.has(period));
-    if (result.records.length === 0) {
+    let missingCodes: string[] = [];
+    if (!result.truncated && !failed.size) {
+      if (Array.isArray(partners)) {
+        const gaps = missingPartners(partners, result.records, completedPeriods, 'S');
+        if (gaps.length) ctx.enrich({ partnersWithoutRecords: gaps });
+        if (result.records.length && gaps.some((gap) => gap.partnerCode === 490))
+          notices.push('Use partner_code 158 for Taiwan services.');
+      }
+      if (Array.isArray(input.flow_code)) {
+        const gaps = flowCoverage(flows, result.records, notices);
+        if (gaps.length) ctx.enrich({ flowsWithoutRecords: gaps });
+      }
+      if (services) {
+        const answered = new Set(result.records.map((row) => row.cmdCode.toUpperCase()));
+        missingCodes = services.filter((code) => !answered.has(code));
+        if (missingCodes.length) ctx.enrich({ serviceCodesWithoutRecords: missingCodes });
+      }
+    }
+    if (result.records.length === 0 && !result.truncated) {
       notices.push(
-        await servicesEmptyNotice(input, classification, completedPeriods, ctx.signal, deadlineAt),
+        await servicesEmptyNotice(
+          {
+            reporter_code: input.reporter_code,
+            flow_code: flows.join(','),
+            partner_code: partners,
+            service_code: services ?? cmdCode,
+          },
+          classification,
+          completedPeriods,
+          ctx.signal,
+          deadlineAt,
+        ),
       );
     } else if (!result.truncated) {
       const answeredPeriods = new Set(result.records.map((record) => record.period));
@@ -261,8 +362,26 @@ export const getServicesTradeTool = tool('comtrade_get_services_trade', {
       );
       if (periodsWithoutRecords.length > 0) {
         ctx.enrich({ periodsWithoutRecords });
+        const reference = getComtradeReferenceService();
+        for (const period of periodsWithoutRecords) {
+          const { counterpartNotice } = periodCounterparts(
+            reference,
+            period,
+            input.reporter_code,
+            partners,
+            'S',
+          );
+          if (counterpartNotice) notices.push(counterpartNotice);
+        }
+      }
+      if (periodsWithoutRecords.length || missingCodes.length) {
         notices.push(
-          await servicesSchemeNotice(input.service_code, classification, ctx.signal, deadlineAt),
+          await servicesSchemeNotice(
+            periodsWithoutRecords.length ? (services ?? cmdCode) : missingCodes,
+            classification,
+            ctx.signal,
+            deadlineAt,
+          ),
         );
       }
     }

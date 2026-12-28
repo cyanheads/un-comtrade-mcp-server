@@ -4,7 +4,7 @@
  */
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { getTopCommoditiesTool } from '@/mcp-server/tools/definitions/get-top-commodities.tool.js';
 import {
@@ -14,11 +14,13 @@ import {
   TRADE_DATA_DEADLINE_MS,
 } from '@/services/comtrade-data/comtrade-data-service.js';
 import type { TradeFlowRecord } from '@/services/comtrade-data/types.js';
+import { initComtradeMetaService } from '@/services/comtrade-meta/comtrade-meta-service.js';
 import {
   ComtradeReferenceService,
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { ReporterStatus } from '@/services/comtrade-reference/types.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 const mockConfig = {} as Parameters<typeof initComtradeDataService>[0];
 const mockStorage = {} as Parameters<typeof initComtradeDataService>[1];
@@ -124,6 +126,8 @@ describe('getTopCommoditiesTool', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     initComtradeDataService(mockConfig, mockStorage);
+    initComtradeMetaService(mockConfig, mockStorage);
+    vi.stubGlobal('fetch', async () => Response.json({ data: [] }));
     initComtradeReferenceService(mockConfig, mockStorage);
     vi.spyOn(ComtradeReferenceService.prototype, 'getCommodityCodes').mockResolvedValue(
       new Map(
@@ -139,7 +143,58 @@ describe('getTopCommoditiesTool', () => {
       truncated: false,
     });
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('scopes empty TOTAL to HS and directs SITC-only years to goods flows with SITC aggregation', async () => {
+    fetchMock.mockResolvedValue({ records: [], totalCount: 0, truncated: false });
+    vi.stubGlobal('fetch', async (input: string) =>
+      Response.json({
+        data: new URL(input).pathname.endsWith('/HS')
+          ? []
+          : [
+              {
+                reporterCode: 842,
+                reporterDesc: 'USA',
+                period: 1985,
+                classificationCode: 'S1',
+                isOriginalClassification: false,
+              },
+              {
+                reporterCode: 842,
+                reporterDesc: 'USA',
+                period: 1985,
+                classificationCode: 'S2',
+                isOriginalClassification: true,
+              },
+            ],
+      }),
+    );
+    const run = await runToolContract(getTopCommoditiesTool, {
+      reporter_code: 842,
+      flow_code: 'X',
+      period: '1985',
+    });
+    expect(run.structuredContent).toMatchObject({
+      coverageNotice: expect.stringContaining('HS TOTAL'),
+    });
+    for (const fragment of [
+      'USA (842)',
+      '1985',
+      'S2 (original)',
+      'S1 (converted)',
+      'classification: "SS"',
+      'classification: "S1"',
+      'comtrade_get_trade_flows',
+      'AG1',
+      'AG2',
+    ]) {
+      expect(run.structuredContent).toMatchObject({ notice: expect.stringContaining(fragment) });
+      expect(textOf(run)).toContain(fragment);
+    }
+  });
 
   it('ranks only matching descendants two levels below a chapter using its own value', async () => {
     useHierarchy([
@@ -402,7 +457,7 @@ describe('getTopCommoditiesTool', () => {
       });
       expect(textOf(result)).toContain(hint);
       expect(textOf(result)).not.toContain('fewer periods');
-      expect(textOf(result)).not.toContain('No commodity data found');
+      expect(textOf(result)).not.toContain('No HS commodity data found');
       if (status === 200) expect(http).toHaveBeenCalledOnce();
       else expect(http.mock.calls.length).toBeGreaterThan(1);
       for (const [url] of http.mock.calls) {
@@ -852,8 +907,8 @@ describe('getTopCommoditiesTool', () => {
         coverageComplete: true,
         missingCodes: [],
         coverageNotice:
-          'Matching TOTAL returned no rows, so no commodity has data for this reporter, partner, flow and period.',
-        notice: `No commodity data found for reporter ${code}, flow=X, period=2022. ${sentence}`,
+          'Matching HS TOTAL returned no rows for this reporter, partner, flow and period.',
+        notice: `No HS commodity data found for reporter ${code}, flow=X, period=2022. ${sentence}`,
         // A known code is named as the reference data names it; an unknown one keeps its code.
         reporterDesc: 'name' in status ? status.name : String(code),
       });
@@ -884,7 +939,7 @@ describe('getTopCommoditiesTool', () => {
       partner_code: 158,
     });
     const notice =
-      'No commodity data found for reporter 842, flow=X, period=2022. UN Comtrade publishes the trade of partner 158 (Taiwan, Province of China) under 490 (Other Asia, nes). Retry with partner_code 490.';
+      'No HS commodity data found for reporter 842, flow=X, period=2022. UN Comtrade publishes the trade of partner 158 (Taiwan, Province of China) under 490 (Other Asia, nes). Retry with partner_code 490.';
     expect(fetchMock.mock.calls[0]?.[0]).toMatchObject({ partnerCode: 158 });
     expect(result.structuredContent).toMatchObject({ commodities: [], notice });
     expect(JSON.stringify(result.content)).toContain(JSON.stringify(notice).slice(1, -1));
@@ -1634,10 +1689,10 @@ describe('getTopCommoditiesTool', () => {
       classificationCode: 'H6',
       denominatorValueUsd: 200,
       notice:
-        'No commodity data found for reporter 76, flow=X, period=2022. Use comtrade_get_data_availability to verify data exists.',
+        'No HS commodity data found for reporter 76, flow=X, period=2022. Use comtrade_get_data_availability to verify data exists.',
     });
     expect(textOf(result)).toContain(
-      'No commodity data found for reporter 76, flow=X, period=2022.',
+      'No HS commodity data found for reporter 76, flow=X, period=2022.',
     );
   });
 
@@ -1685,12 +1740,12 @@ describe('getTopCommoditiesTool', () => {
     });
     const structured = result.structuredContent as { notice?: string; coverageNotice: string };
     expect(structured.notice).toContain('0901');
-    expect(structured.notice).not.toContain('No commodity data found');
+    expect(structured.notice).not.toContain('No HS commodity data found');
     expect(structured.notice).not.toContain('comtrade_get_data_availability');
     expect(structured.coverageNotice).not.toContain('available categories have no ranks or shares');
     const text = textOf(result);
     expect(text).toContain('Incomplete coverage');
-    expect(text).not.toContain('No commodity data found');
+    expect(text).not.toContain('No HS commodity data found');
     expect(text).toContain('Missing codes: none identified');
   });
 
@@ -1750,14 +1805,14 @@ describe('getTopCommoditiesTool', () => {
       const structured = result.structuredContent as { notice?: string; coverageNotice: string };
       expect(structured.notice).toContain('0901');
       expect(structured.notice).toContain('missingCodes');
-      expect(structured.notice).not.toContain('No commodity data found');
+      expect(structured.notice).not.toContain('No HS commodity data found');
       expect(structured.coverageNotice).not.toContain(
         'available categories have no ranks or shares',
       );
       const text = textOf(result);
       expect(text).toContain('Missing codes: 090111');
       expect(text).toContain('Incomplete coverage');
-      expect(text).not.toContain('No commodity data found');
+      expect(text).not.toContain('No HS commodity data found');
     },
   );
 
@@ -1805,13 +1860,13 @@ describe('getTopCommoditiesTool', () => {
         notice: expect.stringContaining('Incomplete coverage'),
       });
       const structured = result.structuredContent as { notice?: string; coverageNotice: string };
-      expect(structured.notice).not.toContain('No commodity data found');
+      expect(structured.notice).not.toContain('No HS commodity data found');
       expect(structured.coverageNotice).not.toContain(
         'available categories have no ranks or shares',
       );
       const text = textOf(result);
       expect(text).toContain('Incomplete coverage');
-      expect(text).not.toContain('No commodity data found');
+      expect(text).not.toContain('No HS commodity data found');
     },
   );
 

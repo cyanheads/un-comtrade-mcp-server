@@ -5,7 +5,6 @@
 
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getTopServicesPartnersTool } from '@/mcp-server/tools/definitions/get-top-services-partners.tool.js';
 import {
@@ -19,6 +18,7 @@ import {
   initComtradeReferenceService,
 } from '@/services/comtrade-reference/comtrade-reference-service.js';
 import type { CountryEntry } from '@/services/comtrade-reference/types.js';
+import { runToolContract } from '../run-tool-contract.js';
 
 vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({ apiBaseUrl: 'https://comtradeapi.un.org', subscriptionKey: '' }),

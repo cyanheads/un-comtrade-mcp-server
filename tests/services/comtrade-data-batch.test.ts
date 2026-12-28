@@ -79,6 +79,56 @@ describe('trade data request and normalization boundaries', () => {
     if ('error' in result) throw result.error;
     return result.value;
   }
+  it('deduplicates partner rows independently by flow even with no partner filter', async () => {
+    fetchMock.mockResolvedValue(
+      Response.json({
+        data: [
+          { ...row, flowCode: 'M' },
+          { ...row, flowCode: 'X', primaryValue: 5 },
+          { ...row, flowCode: 'M', motCode: 100, primaryValue: 4 },
+        ],
+      }),
+    );
+    const result = await finish(svc.fetchTradeData({ ...params, flowCode: 'M,X' }));
+    expect(result.records).toMatchObject([
+      { flowCode: 'M', primaryValue: 10 },
+      { flowCode: 'X', primaryValue: 5 },
+    ]);
+  });
+
+  it.each([
+    { partnerCode: undefined },
+    { flowCode: undefined },
+    { cmdCode: undefined },
+    { partnerCode: null },
+    { flowCode: '' },
+    { cmdCode: '' },
+  ])('rejects a multi-filter response with an unidentified row (%j)', async (omitted) => {
+    fetchMock.mockResolvedValue(
+      Response.json({ data: [{ ...row, flowCode: 'M', cmdCode: 'SG', ...omitted }] }),
+    );
+    await expect(
+      finish(
+        svc.fetchTradeData({
+          ...params,
+          typeCode: 'S',
+          classificationCode: 'EB',
+          partnerCode: [0, 826],
+          flowCode: 'M,X',
+          cmdCode: 'S,SG',
+        }),
+      ),
+    ).rejects.toMatchObject({
+      data: { reason: 'invalid_upstream_response', retryable: false },
+    });
+  });
+
+  it('rejects a flow that conflicts with an explicit request instead of charging it to the wrong balance side', async () => {
+    fetchMock.mockResolvedValue(Response.json({ data: [{ ...row, flowCode: 'M' }] }));
+    await expect(finish(svc.fetchTradeData({ ...params, partnerCode: 0 }))).rejects.toMatchObject({
+      data: { reason: 'invalid_upstream_response' },
+    });
+  });
   it('characterizes sparse HS values and the aggregate predicate', async () => {
     fetchMock.mockResolvedValue(
       Response.json({
@@ -240,7 +290,13 @@ describe('trade data request and normalization boundaries', () => {
     },
   );
   it('replays captured AG2 chapters with the reproduced TOTAL sum', async () => {
-    fetchMock.mockResolvedValue(Response.json({ count: 97, data: chapters }));
+    // The compact chapter fixture omits the shared identity columns.
+    fetchMock.mockResolvedValue(
+      Response.json({
+        count: 97,
+        data: chapters.map((chapter) => ({ ...chapter, partnerCode: 0, flowCode: 'X' })),
+      }),
+    );
     const result = await finish(svc.fetchTradeData({ ...params, partnerCode: 0, cmdCode: 'AG2' }));
     expect(new Set(result.records.map((r) => r.cmdCode)).size).toBe(97);
     expect(result.records.reduce((sum, r) => sum + (r.primaryValue ?? 0), 0)).toBe(2062089832731);
@@ -1042,12 +1098,14 @@ describe('trade data request and normalization boundaries', () => {
           },
           { ...row, cmdCode: '01', flowCode: 'M', primaryValue: 55, cifvalue: 55, fobvalue: 0 },
           // Zero valuations on a row without a positive value stay.
-          { ...row, cmdCode: '02', primaryValue: 0, fobvalue: 0, cifvalue: 0 },
+          { ...row, cmdCode: '02', flowCode: 'X', primaryValue: 0, fobvalue: 0, cifvalue: 0 },
         ],
       }),
     );
     const [exportTotal, imports, noValue] = (
-      await finish(svc.fetchTradeData({ ...params, partnerCode: 0, cmdCode: 'TOTAL,01,02' }))
+      await finish(
+        svc.fetchTradeData({ ...params, flowCode: 'X,M', partnerCode: 0, cmdCode: 'TOTAL,01,02' }),
+      )
     ).records;
     expect(exportTotal).toMatchObject({ fobvalue: 120_147_865_723 });
     expect(exportTotal).not.toHaveProperty('cifvalue');

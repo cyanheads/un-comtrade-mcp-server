@@ -5,6 +5,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
+import { selectorPolicy } from './tool-input.js';
 
 const ServerConfigSchema = z.object({
   clampLimits: z.stringbool().default(true),
@@ -28,6 +29,7 @@ let _config: ServerConfig | undefined;
 
 /** Lazy-parsed server config from environment variables. Throws ConfigurationError on invalid values. */
 export function getServerConfig(): ServerConfig {
+  if (typeof selectorPolicy !== 'boolean') throw selectorPolicy;
   _config ??= parseEnvConfig(ServerConfigSchema, {
     clampLimits: 'COMTRADE_CLAMP_LIMITS',
     subscriptionKey: 'COMTRADE_SUBSCRIPTION_KEY',

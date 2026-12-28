@@ -3,6 +3,8 @@
  * @module mcp-server/tools/comtrade-input
  */
 import { z } from '@cyanheads/mcp-ts-core';
+import { expandedSelector } from '@/mcp-server/tools/expanded-selectors.js';
+import { MAX_ITEMS } from '@/mcp-server/tools/trade-batch-input.js';
 import {
   BEC_LEVELS,
   COMMODITY_CLASSIFICATIONS,
@@ -83,12 +85,50 @@ export const servicesClassificationSchema = z.preprocess(
     })
     .default('EB'),
 );
-/** Flow grammar for goods. */
-export const goodsFlowSchema = z
+/** Keep numeric strings accepted by argument repair even when the field advertises a union. */
+function partnerNumber(value: unknown) {
+  return typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+}
+const partner = z.preprocess(partnerNumber, m49Schema);
+
+/** One partner or up to 20 distinct codes per upstream request. */
+export const tradePartnerSchema = expandedSelector(
+  m49Schema,
+  z.union([
+    partner.describe('One M49 partner code.'),
+    z.array(partner).min(1).max(MAX_ITEMS).describe('Partner codes to query together.'),
+  ]),
+);
+
+const originalGoodsFlow = z
   .string()
   .trim()
   .toUpperCase()
   .pipe(z.enum(['M', 'X', 'RX', 'RM']));
+const goodsFlow = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .pipe(z.enum([...originalGoodsFlow.out.options, 'DX', 'FM', 'MIP', 'MOP', 'XIP', 'XOP']));
+/** Goods flow lists preserve requested order. Rankings still use flowSchema. */
+export const goodsFlowSchema = expandedSelector(
+  originalGoodsFlow.describe(
+    'Trade flow direction: M=imports, X=exports, RX=re-exports, RM=re-imports.',
+  ),
+  z
+    .union([
+      goodsFlow.describe('One goods flow code.'),
+      z.array(goodsFlow).min(1).max(MAX_ITEMS).describe('Goods flow codes to query together.'),
+    ])
+    .describe(
+      'One flow or a list. M imports, X exports, RX re-exports, RM re-imports, DX domestic exports, FM foreign imports, MIP imports for inward processing, MOP imports after outward processing, XIP exports after inward processing, XOP exports for outward processing. Totals and subflows overlap, so do not sum them.',
+    ),
+);
+
+/** Whether a scalar goods flow needs the expanded validation policy. */
+export function isNewGoodsFlow(code: string): boolean {
+  return !originalGoodsFlow.safeParse(code).success;
+}
 /** Import/export flow grammar for services and rankings. */
 export const flowSchema = z
   .string()
