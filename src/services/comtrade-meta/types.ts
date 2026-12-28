@@ -62,9 +62,9 @@ export interface DatasetMetadataRecord {
   /** Frequency code: A=annual, M=monthly. */
   freqCode: string;
   /** Period (YYYY or YYYYMM). */
-  period: string;
+  period?: string;
   /** M49 reporter code. */
-  reporterCode: number;
+  reporterCode?: number;
   /** Normalized reporting basis; omitted when all fields and publications are blank or N/A. */
   reportingBasis?: ReportingBasis;
   /** Trade type: C=commodities, S=services. */

@@ -18,17 +18,76 @@ beforeEach(() => {
   initComtradeReferenceService(config, storage);
 });
 afterEach(() => vi.unstubAllGlobals());
+it('requests all four SITC revisions without reporter filters and never serves a partial union', async () => {
+  const urls: URL[] = [];
+  let malformed = false;
+  vi.stubGlobal('fetch', async (input: string) => {
+    const url = new URL(input);
+    urls.push(url);
+    const classificationCode = url.pathname.split('/').at(-1);
+    if (malformed && classificationCode === 'S3') return Response.json({ data: null });
+    return Response.json({ data: [{ classificationCode, period: 2006, reporterCode: 368 }] });
+  });
+  const svc = new ComtradeMetaService(config, storage);
+  const params = { classificationCode: 'SS', period: ['1985', '2006', '1985'] };
+  const rows = await svc.getDataAvailability(params);
+  expect(rows.map((r) => r.classificationCode)).toEqual(['S1', 'S2', 'S3', 'S4']);
+  expect(urls.map((url) => url.searchParams.get('period'))).toEqual(Array(4).fill('1985,2006'));
+  malformed = true;
+  await expect(svc.getDataAvailability({ classificationCode: 'SS' })).rejects.toMatchObject({
+    data: { reason: 'invalid_upstream_response' },
+  });
+});
+it('keeps sparse explicit SITC edition responses and does not split SS metadata reads', async () => {
+  const fetchMock = vi
+    .fn<typeof fetch>()
+    .mockImplementation(async () => Response.json({ data: [{ reporterCode: 842, period: 1985 }] }));
+  vi.stubGlobal('fetch', fetchMock);
+  const svc = new ComtradeMetaService(config, storage);
+  expect(await svc.getDataAvailability({ classificationCode: 'S1' })).toMatchObject([
+    { classificationCode: 'S1', reporterCode: 842 },
+  ]);
+  expect(await svc.getMetadata({ classificationCode: 'SS' })).toMatchObject([
+    { reporterCode: 842, period: '1985' },
+  ]);
+  expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+    '/public/v1/getDA/C/A/S1',
+    '/public/v1/getMetadata/C/A/SS',
+  ]);
+});
+it('does not assign unidentified metadata to World or infer SITC from a mixed response', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({ data: [{ period: 2022 }] }));
+  const service = new ComtradeMetaService(config, storage);
+  const [entry] = await service.getMetadata({ reporterCode: [0, 276] });
+  expect(entry).not.toHaveProperty('reporterCode');
+  await expect(
+    service.getDataAvailability({ classificationCode: 'SS', reporterCode: 276 }),
+  ).rejects.toMatchObject({
+    data: { reason: 'invalid_upstream_response' },
+  });
+});
+
 it('characterizes explicit classification forwarding and sparse metadata', async () => {
   const fetchMock = vi
     .fn<typeof fetch>()
-    .mockResolvedValue(Response.json({ data: [{ period: 2022 }] }));
+    .mockImplementation(async () => Response.json({ data: [{ period: 2022 }] }));
   vi.stubGlobal('fetch', fetchMock);
-  const rows = await new ComtradeMetaService(config, storage).getDataAvailability({
+  const service = new ComtradeMetaService(config, storage);
+  const selection = {
     typeCode: 'S',
     classificationCode: 'EB02',
+  } as const;
+  await expect(service.getDataAvailability(selection)).rejects.toMatchObject({
+    data: { reason: 'invalid_upstream_response' },
   });
+  const rows = await service.getDataAvailability({ ...selection, reporterCode: 276 });
   expect(String(fetchMock.mock.calls[0]![0])).toContain('/S/A/EB02');
-  expect(rows[0]).toMatchObject({ period: '2022', classificationCode: 'EB02', typeCode: 'S' });
+  expect(rows[0]).toMatchObject({
+    reporterCode: 276,
+    period: '2022',
+    classificationCode: 'EB02',
+    typeCode: 'S',
+  });
 });
 it.each([
   ['C', undefined, 'HS'],
@@ -61,7 +120,11 @@ it('preserves independent release dates and omits absent dates', async () => {
       }),
     ),
   );
-  const rows = await new ComtradeMetaService(config, storage).getDataAvailability({});
+  const rows = await new ComtradeMetaService(config, storage).getDataAvailability({
+    reporterCode: 276,
+    period: '2022',
+  });
+  expect(rows.every((row) => row.reporterCode === 276 && row.period === '2022')).toBe(true);
   expect(rows[0]).toMatchObject({
     firstReleased: '2023-03-09T19:23:39.45',
     lastReleased: '2024-04-01',

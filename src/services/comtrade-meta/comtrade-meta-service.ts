@@ -12,6 +12,7 @@ import { fetchWithTimeout, requestContextService, withRetry } from '@cyanheads/m
 import { getServerConfig } from '@/config/server-config.js';
 import { upstreamValidationError } from '@/services/comtrade-data/upstream-validation-error.js';
 import { getComtradeReferenceService } from '@/services/comtrade-reference/comtrade-reference-service.js';
+import { RANKED_GOODS_CLASSIFICATIONS } from '@/services/comtrade-reference/types.js';
 import {
   type DataAvailabilityRecord,
   type DatasetMetadataRecord,
@@ -22,6 +23,11 @@ import {
 } from './types.js';
 
 const FETCH_TIMEOUT_MS = 30_000;
+
+/** Edition-specific SITC availability endpoints. */
+export const SITC_EDITIONS: ReadonlySet<string> = new Set(
+  RANKED_GOODS_CLASSIFICATIONS.filter((code) => code.startsWith('S') && code !== 'SS'),
+);
 
 /** Default total wall-clock budget for metadata/availability calls, under MCP clients' 60 s timeout. */
 export const DEFAULT_META_DEADLINE_MS = 52_000;
@@ -63,6 +69,12 @@ function serializePeriods(period: string | string[] | undefined): string | undef
   if (!Array.isArray(period)) return period || undefined;
   const unique = [...new Set(period.filter(Boolean))];
   return unique.length > 0 ? unique.join(',') : undefined;
+}
+
+/** A filter identifies a sparse row only when it selected exactly one distinct value. */
+function soleSelector<T extends string | number>(value: T | T[] | undefined): T | undefined {
+  if (!Array.isArray(value)) return value;
+  return new Set(value).size === 1 ? value[0] : undefined;
 }
 
 function normalizeDatasetCode(value: string | number | null | undefined): string | undefined {
@@ -240,7 +252,38 @@ export class ComtradeMetaService {
   async getDataAvailability(
     params: DataAvailabilityParams,
     signal?: AbortSignal,
-    deadlineAt?: number,
+    deadlineAt = Date.now() + DEFAULT_META_DEADLINE_MS,
+  ): Promise<DataAvailabilityRecord[]> {
+    const sitc = params.typeCode !== 'S' && params.classificationCode?.trim() === 'SS';
+    // SS mixes classification families for selected reporters and misses entire editions globally.
+    if (sitc && serializeReporters(params.reporterCode) === undefined) {
+      const siblings = new AbortController();
+      const combined = signal ? AbortSignal.any([signal, siblings.signal]) : siblings.signal;
+      try {
+        const batches = await Promise.all(
+          Array.from(SITC_EDITIONS, async (classificationCode) => {
+            const rows = await this.fetchAvailability(
+              { ...params, classificationCode },
+              combined,
+              deadlineAt,
+            );
+            return rows.filter((row) => row.classificationCode === classificationCode);
+          }),
+        );
+        combined.throwIfAborted();
+        return batches.flat();
+      } finally {
+        siblings.abort();
+      }
+    }
+    const rows = await this.fetchAvailability(params, signal, deadlineAt);
+    return sitc ? rows.filter((row) => SITC_EDITIONS.has(row.classificationCode)) : rows;
+  }
+
+  private async fetchAvailability(
+    params: DataAvailabilityParams,
+    signal: AbortSignal | undefined,
+    deadlineAt: number,
   ): Promise<DataAvailabilityRecord[]> {
     const {
       typeCode,
@@ -257,18 +300,33 @@ export class ComtradeMetaService {
       deadlineAt,
     );
     const ref = getComtradeReferenceService();
+    const requestedReporter = soleSelector(params.reporterCode);
+    const requestedPeriod = soleSelector(params.period);
 
     return raw.data.map((row) => {
-      const reporterEntry =
-        typeof row.reporterCode === 'number' ? ref.getCountryByCode(row.reporterCode) : undefined;
+      const reporterCode = row.reporterCode ?? requestedReporter;
+      const period = String(row.period ?? '').trim() || requestedPeriod;
+      const classificationCode = row.classificationCode?.trim() || classCode;
+      if (
+        reporterCode === undefined ||
+        !period ||
+        (typeCode === 'C' && classCode === 'SS' && classificationCode === 'SS')
+      ) {
+        throw new McpError(
+          JsonRpcErrorCode.SerializationError,
+          'UN Comtrade returned an availability record without a unique reporter, period or edition. Retry with a single reporter, period and classification.',
+          { reason: 'invalid_upstream_response' },
+        );
+      }
+      const reporterEntry = ref.getCountryByCode(reporterCode);
       const datasetCode = normalizeDatasetCode(row.datasetCode);
       return {
         ...(datasetCode !== undefined && { datasetCode }),
-        reporterCode: row.reporterCode ?? 0,
-        reporterDesc: row.reporterDesc || reporterEntry?.name || String(row.reporterCode ?? ''),
-        period: String(row.period ?? ''),
+        reporterCode,
+        reporterDesc: row.reporterDesc || reporterEntry?.name || String(reporterCode),
+        period,
         freqCode: row.freqCode ?? freqCode,
-        classificationCode: row.classificationCode ?? classCode,
+        classificationCode,
         ...(row.isOriginalClassification != null && {
           isOriginalClassification: row.isOriginalClassification,
         }),
@@ -300,13 +358,17 @@ export class ComtradeMetaService {
       deadlineAt,
     );
 
+    const requestedReporter = soleSelector(params.reporterCode);
+    const requestedPeriod = soleSelector(params.period);
     return raw.data.map((entry) => {
       const datasetCode = normalizeDatasetCode(entry.datasetCode);
       const reportingBasis = buildReportingBasis(entry.notes);
+      const reporterCode = entry.reporterCode ?? requestedReporter;
+      const period = String(entry.period ?? '').trim() || requestedPeriod;
       return {
         ...(datasetCode !== undefined && { datasetCode }),
-        reporterCode: entry.reporterCode ?? 0,
-        period: String(entry.period ?? ''),
+        ...(reporterCode !== undefined && { reporterCode }),
+        ...(period && { period }),
         freqCode: entry.freqCode ?? freqCode,
         typeCode: entry.typeCode ?? typeCode,
         ...(reportingBasis !== undefined && { reportingBasis }),
