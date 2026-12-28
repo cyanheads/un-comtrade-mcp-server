@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.3](changelog/0.5.x/0.5.3.md) — 2026-12-28
+
+Compare bilateral trade in one call and check which classification and reporting area cover each period.
+
 ## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-12-25
 
 Add reporting-basis metadata, multi-reporter availability, World services coverage, period and HS edition gap checks, period-aware area hints, and folded search.

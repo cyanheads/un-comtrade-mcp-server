@@ -1,6 +1,6 @@
 # un-comtrade-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 10:25:16
+Generated on: 2026-12-28 13:54:19
 
 ```text
 un-comtrade-mcp-server/
@@ -137,7 +137,6 @@ un-comtrade-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -145,7 +144,8 @@ un-comtrade-mcp-server/
 │       └── SKILL.md
 ├── src/
 │   ├── config/
-│   │   └── server-config.ts
+│   │   ├── server-config.ts
+│   │   └── tool-input.ts
 │   ├── mcp-server/
 │   │   ├── prompts/
 │   │   │   └── definitions/
@@ -169,9 +169,12 @@ un-comtrade-mcp-server/
 │   │       │   └── search-commodities.tool.ts
 │   │       ├── commodity-coverage.ts
 │   │       ├── comtrade-input.ts
+│   │       ├── expanded-selectors.ts
 │   │       ├── hs-edition-notice.ts
+│   │       ├── partner-notice.ts
 │   │       ├── reporter-notice.ts
 │   │       ├── services-empty-notice.ts
+│   │       ├── sitc-coverage.ts
 │   │       ├── trade-batch-input.ts
 │   │       ├── trade-page.ts
 │   │       └── trade-values.ts
@@ -239,23 +242,26 @@ un-comtrade-mcp-server/
 │   │   ├── comtrade-data-service.test.ts
 │   │   ├── comtrade-meta-service.test.ts
 │   │   └── comtrade-reference-service.test.ts
-│   └── tools/
-│       ├── comtrade-batch-contract.test.ts
-│       ├── comtrade-input-contract.test.ts
-│       ├── get-data-availability.tool.test.ts
-│       ├── get-services-trade.tool.test.ts
-│       ├── get-top-commodities.tool.test.ts
-│       ├── get-top-partners.tool.test.ts
-│       ├── get-top-reporters.tool.test.ts
-│       ├── get-top-services-partners.tool.test.ts
-│       ├── get-trade-balance.tool.test.ts
-│       ├── get-trade-flows.tool.test.ts
-│       ├── list-service-categories.tool.test.ts
-│       ├── lookup-countries.tool.test.ts
-│       ├── reporter-notice.test.ts
-│       ├── search-commodities.tool.test.ts
-│       ├── trade-page.test.ts
-│       └── trade-values.test.ts
+│   ├── tools/
+│   │   ├── comtrade-batch-contract.test.ts
+│   │   ├── comtrade-input-contract.test.ts
+│   │   ├── expanded-selectors.test.ts
+│   │   ├── get-data-availability.tool.test.ts
+│   │   ├── get-services-trade.tool.test.ts
+│   │   ├── get-top-commodities.tool.test.ts
+│   │   ├── get-top-partners.tool.test.ts
+│   │   ├── get-top-reporters.tool.test.ts
+│   │   ├── get-top-services-partners.tool.test.ts
+│   │   ├── get-trade-balance.tool.test.ts
+│   │   ├── get-trade-flows.tool.test.ts
+│   │   ├── list-service-categories.tool.test.ts
+│   │   ├── lookup-countries.tool.test.ts
+│   │   ├── reporter-notice.test.ts
+│   │   ├── search-commodities.tool.test.ts
+│   │   ├── trade-page.test.ts
+│   │   ├── trade-selections.test.ts
+│   │   └── trade-values.test.ts
+│   └── run-tool-contract.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

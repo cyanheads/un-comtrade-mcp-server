@@ -6,7 +6,7 @@
     "url": "https://github.com/cyanheads/un-comtrade-mcp-server",
     "source": "github"
   },
-  "version": "0.5.2",
+  "version": "0.5.3",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/un-comtrade-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.5.2",
+      "version": "0.5.3",
       "environmentVariables": [
         {
           "name": "COMTRADE_EXPANDED_SELECTORS",
@@ -56,7 +56,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/un-comtrade-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.5.2",
+      "version": "0.5.3",
       "environmentVariables": [
         {
           "name": "COMTRADE_EXPANDED_SELECTORS",
